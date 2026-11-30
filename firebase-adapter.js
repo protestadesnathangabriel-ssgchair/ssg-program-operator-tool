@@ -12,13 +12,12 @@
   let authReadyResolve;
   const authReady = new Promise(resolve => { authReadyResolve = resolve; });
   auth.onAuthStateChanged(user => authReadyResolve(user));
-  async function ensureViewerAuth(){ await authReady; if(!auth.currentUser) await auth.signInAnonymously(); return auth.currentUser; }
 
   function err(message, code='APP_ERROR'){ const e=new Error(message); e.code=code; return e; }
   async function currentAccess(){
     await authReady;
     const user = auth.currentUser;
-    if(!user) throw err('AUTH_REQUIRED: Sign in with Google first.','AUTH_REQUIRED');
+    if(!user||user.isAnonymous) throw err('AUTH_REQUIRED: Sign in with Google first.','AUTH_REQUIRED');
     const snap = await db.collection('users').doc(user.uid).get();
     const role = snap.exists ? String(snap.data().role||'').toLowerCase() : '';
     return {user, role:['officer','admin'].includes(role)?role:'viewer'};
@@ -63,12 +62,13 @@
     out.visibility='PUBLIC'; out.publicAccess='EDIT'; out.ownerUsername='SSG OFFICER'; out.ownerName='SSG Officer';
     out.hosts=Array.isArray(g.hosts)?g.hosts:[];
     out.sections=(Array.isArray(g.sections)?g.sections:[]).map((s,si)=>({
+      ...s,
       id:String(s.id||('SEC_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))),
       title:String(s.title||`Section ${si+1}`),startTime:String(s.startTime||''),endTime:String(s.endTime||''),notes:String(s.notes||''),
       ...(/^#[0-9a-f]{6}$/i.test(s.color||'')?{color:s.color}:{}),
-      items:(Array.isArray(s.items)?s.items:[]).map((it,ii)=>({...it,id:String(it.id||('ITM_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))),number:String(it.number||ii+1),title:String(it.title||`Program Item ${ii+1}`),trt:String(it.trt||it.duration||'')}))
+      items:(Array.isArray(s.items)?s.items:[]).map((it,ii)=>({...it,id:String(it.id||('ITM_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))),number:String(it.number??ii+1),title:String(it.title||`Program Item ${ii+1}`),trt:String(it.trt??it.duration??'')}))
     }));
-    out.standaloneItems=(Array.isArray(g.standaloneItems)?g.standaloneItems:[]).map((it,ii)=>({...it,id:String(it.id||('ITM_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))),number:String(it.number||ii+1),title:String(it.title||`Program Item ${ii+1}`),trt:String(it.trt||it.duration||'')}));
+    out.standaloneItems=(Array.isArray(g.standaloneItems)?g.standaloneItems:[]).map((it,ii)=>({...it,id:String(it.id||('ITM_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))),number:String(it.number??ii+1),title:String(it.title||`Program Item ${ii+1}`),trt:String(it.trt??it.duration??'')}));
     return out;
   }
   async function getGuide(id){
@@ -138,6 +138,19 @@
     };
   }
   
+  function libraryDuration(row){
+    for(const value of [row.durationSeconds,row.trtSeconds,row.duration]){
+      const seconds=Number(value);
+      if(Number.isFinite(seconds)&&seconds>0)return seconds;
+      if(typeof value!=='string')continue;
+      const match=/^(\d+):([0-5]\d)(?::([0-5]\d))?$/.exec(value.trim());
+      if(match){
+        const total=match[3]===undefined?Number(match[1])*60+Number(match[2]):Number(match[1])*3600+Number(match[2])*60+Number(match[3]);
+        if(total>0)return total;
+      }
+    }
+    return null;
+  }
   async function apiCall(method,args){
     const publicMethods=['getBootstrap','getGuides','getGuide','submitOfficerRequest','warmupLibraries'];
     if(!publicMethods.includes(method)) await requireOfficer();
@@ -247,9 +260,18 @@
         return {success:true,message:'Guide deleted successfully.'};
       }
       case 'getCPFCTemplate': return getCPFCTemplate();
+      case 'searchProgramAssets': {
+        const results=await Promise.allSettled([
+          apiCall('searchMcgiMedia',a),
+          apiCall('searchMcgiSongs',a)
+        ]);
+        if(results.every(result=>result.status==='rejected'))throw results[0].reason;
+        const [media,songs]=results.map(result=>result.status==='fulfilled'?result.value:[]);
+        return [...media,...songs.map(song=>({...song,name:song.title,url:song.link,mimeType:song.mediaType,folder:song.source}))];
+      }
       case 'searchMcgiSongs': {
         const rows=await searchByTerms('songLibrary',a[0],['title','link','searchText']);
-        return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||''}));
+        return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||'',mediaType:r.mediaType||r.mimeType||'',durationSeconds:libraryDuration(r)}));
       }
       case 'searchMcgiLyrics': {
         const rows=await searchByTerms('lyricsLibrary',a[0],['title','content','version','searchText']);
@@ -263,7 +285,7 @@
       }
       case 'searchMcgiMedia': {
         const rows=await searchByTerms('mediaLibrary',a[0],['name','folder','mimeType','searchText'],100);
-        return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||'',url:r.url||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:Number(r.durationSeconds||r.duration||r.trtSeconds||0)||null}));
+        return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||'',url:r.url||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:libraryDuration(r)}));
       }
       case 'getMcgiMediaDuration': return {success:false,durationSeconds:null,message:'Automatic Google Drive video-duration lookup is not available in the GitHub Pages + Spark configuration. Enter duration manually or use the media link.'};
       case 'warmupLibraries': return {success:true,message:'Firestore libraries are ready.'};
@@ -322,7 +344,7 @@
     listOnlineOperators:(guideId,onNext,onError)=>{
       let unsubscribe=null,cancelled=false;
       const fail=typeof onError==='function'?onError:(e=>console.error('Operator list error:',e));
-      Promise.resolve().then(ensureViewerAuth).then(()=>{
+      Promise.resolve().then(currentAccess).then(()=>{
         if(cancelled)return;
         unsubscribe=db.collection('operatorSessions').where('guideId','==',String(guideId)).onSnapshot(snap=>{
           const now=Date.now();
@@ -335,7 +357,7 @@
     subscribeOperatorSession:(uid,onNext,onError)=>{
       let unsubscribe=null,cancelled=false;
       const fail=typeof onError==='function'?onError:(e=>console.error('Operator session error:',e));
-      Promise.resolve().then(ensureViewerAuth).then(()=>{
+      Promise.resolve().then(currentAccess).then(()=>{
         if(cancelled)return;
         unsubscribe=db.collection('operatorSessions').doc(String(uid)).onSnapshot(snap=>{
           if(!snap.exists){if(typeof onNext==='function')onNext(null);return;}

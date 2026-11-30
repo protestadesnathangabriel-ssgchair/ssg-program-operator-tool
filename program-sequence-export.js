@@ -3,7 +3,26 @@
 const enc=new TextEncoder(), W='http://schemas.openxmlformats.org/wordprocessingml/2006/main', R='http://schemas.openxmlformats.org/officeDocument/2006/relationships', P='http://schemas.openxmlformats.org/package/2006/relationships';
 const head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
 const xml=s=>String(s??'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g,'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
-const caps=value=>String(value??'').replace(/(?:https?:\/\/|www\.)[^\s<>]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|[^\s]+/gi,part=>/^(?:https?:\/\/|www\.)/i.test(part)||/^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(part)?part:part.toUpperCase());
+function caps(value, offset){
+  const text=String(value??'');
+  const protectedText=/(?:https?:\/\/|www\.)[^\s<>]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi;
+  let start=0, position=offset, result='';
+  function appendUpper(end){
+    const chunk=text.slice(start,end);
+    result+=chunk.toUpperCase();
+    if(offset>start){
+      const selected=text.slice(start,Math.min(offset,end));
+      position+=selected.toUpperCase().length-selected.length;
+    }
+  }
+  for(const match of text.matchAll(protectedText)){
+    appendUpper(match.index);
+    result+=match[0];
+    start=match.index+match[0].length;
+  }
+  appendUpper(text.length);
+  return offset===undefined?result:position;
+}
 function build(g,opt={},format){
  if(g?.type!=='PROGRAM_SEQUENCE')throw Error('Program Sequence only');
  const sizes={a4:[11906,16838],letter:[12240,15840],folio:[12240,18720],legal:[12240,20160]};
@@ -24,5 +43,5 @@ function build(g,opt={},format){
 }
 function crc(a){let c=~0;for(const b of a){c^=b;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (~c)>>>0;}
 function zip(files){let chunks=[],central=[],offset=0,cs=0;for(const [name,text] of Object.entries(files)){const n=enc.encode(name),d=enc.encode(text),c=crc(d),h=new Uint8Array(30+n.length),v=new DataView(h.buffer);v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint32(14,c,true);v.setUint32(18,d.length,true);v.setUint32(22,d.length,true);v.setUint16(26,n.length,true);h.set(n,30);const q=new Uint8Array(46+n.length),z=new DataView(q.buffer);z.setUint32(0,0x02014b50,true);z.setUint16(4,20,true);z.setUint16(6,20,true);z.setUint32(16,c,true);z.setUint32(20,d.length,true);z.setUint32(24,d.length,true);z.setUint16(28,n.length,true);z.setUint32(42,offset,true);q.set(n,46);chunks.push(h,d);central.push(q);offset+=h.length+d.length;cs+=q.length;}const e=new Uint8Array(22),v=new DataView(e.buffer);v.setUint32(0,0x06054b50,true);v.setUint16(8,central.length,true);v.setUint16(10,central.length,true);v.setUint32(12,cs,true);v.setUint32(16,offset,true);const out=new Uint8Array(offset+cs+22);let p=0;for(const a of [...chunks,...central,e]){out.set(a,p);p+=a.length;}return out;}
-root.SSGSequenceWord={build};
+root.SSGSequenceWord={build,caps};
 })(globalThis);
