@@ -68,6 +68,8 @@ export async function accountStatus(token,claims,env){
 
 export async function serviceToken(env){
   if(local(env))return 'owner';
+  if(env.ENVIRONMENT==='staging'&&!env.FIREBASE_SERVICE_EMAIL?.endsWith('@'+env.FIREBASE_PROJECT+'.iam.gserviceaccount.com'))
+    throw fault(503,'Staging checkpoint identity is invalid');
   if(!env.FIREBASE_SERVICE_EMAIL||!env.FIREBASE_SERVICE_PRIVATE_KEY)throw fault(503,'Checkpoint credentials missing');
   if(credentials?.email===env.FIREBASE_SERVICE_EMAIL&&credentials.expires>Date.now()+60000)return credentials.token;
   const keyText=env.FIREBASE_SERVICE_PRIVATE_KEY.replace(/-----[^-]+-----|\s/g,'');

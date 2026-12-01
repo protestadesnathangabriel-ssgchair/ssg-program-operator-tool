@@ -30,7 +30,14 @@ export default {
     try{
       const url=new URL(request.url);
       if(local(env)&&!['127.0.0.1','localhost'].includes(url.hostname))throw fault(403,'Demo runtime is loopback-only');
+      const staging=env.ENVIRONMENT==='staging';
+      if(staging&&(!/^ssg-operate-v2-staging(?:-[a-z0-9]{2,7})?$/.test(env.FIREBASE_PROJECT)||
+        !/^https:\/\/ssg-operate-v2-staging(?:-[a-z0-9]{2,7})?\.web\.app$/.test(env.FRONTEND_ORIGIN)))
+        throw fault(503,'Staging target is invalid');
       cors=originFor(request,env);
+      if(staging&&url.pathname==='/health'&&request.method==='GET')
+        return Response.json({ok:true,environment:'staging'},{headers:{...cors,'Cache-Control':'no-store'}});
+      if(staging&&request.method==='OPTIONS'&&!request.headers.get('Origin'))throw fault(403,'Origin required');
       if(request.method==='OPTIONS')return new Response(null,{status:204,headers:{
         ...cors,'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type'
       }});
@@ -38,7 +45,8 @@ export default {
       const match=url.pathname.match(/^\/programs\/([A-Za-z0-9_-]{1,128})\/(socket|seed|checkpoint|start|delete|metrics|access)$/);
       if(!match)throw fault(404,'Unknown live endpoint');
       const [,id,action]=match;
-      if(action==='metrics'&&!local(env))throw fault(404,'Unknown live endpoint');
+      if(staging&&!request.headers.get('Origin'))throw fault(403,'Origin required');
+      if(action==='metrics'&&!local(env)&&!staging)throw fault(404,'Unknown live endpoint');
       if(request.method!==(['socket','metrics','access'].includes(action)?'GET':'POST'))throw fault(405,'Method not allowed');
       if(request.body){
         const reader=request.body.getReader();
@@ -84,6 +92,7 @@ export class LiveProgram extends DurableObject {
     const row=cursor.toArray()[0];
     this.current=row?JSON.parse(row.document):null;
     this.tail=Promise.resolve();
+    this.instance=crypto.randomUUID();
     this.stats={sqliteReads:cursor.rowsRead,sqliteWrites:0,accepted:0,received:0,sent:0,deltaBytes:0,checkpoints:0,sockets:0};
   }
   enqueue(fn){
@@ -108,7 +117,8 @@ export class LiveProgram extends DurableObject {
   broadcast(payload){
     const message=JSON.stringify(payload);
     for(const socket of this.ctx.getWebSockets()){
-      if(socket.deserializeAttachment()?.expires<=Date.now()){socket.close(4001,'Authorization expired');continue;}
+      const actor=socket.deserializeAttachment();
+      if(!actor||actor.expires<=Date.now()){socket.close(4001,'Authorization expired');continue;}
       this.send(socket,message);
       if(payload.type==='delta')this.stats.deltaBytes+=encoder.encode(message).length;
     }
@@ -129,7 +139,7 @@ export class LiveProgram extends DurableObject {
           return new Response(null,{status:101,webSocket:client,headers:{'Sec-WebSocket-Protocol':protocol}});
         }
         if(!actor.officer)throw fault(403,'Officer access required');
-        if(action==='metrics')return Response.json({...this.stats,revision:this.current?.revision,snapshotBytes:encoder.encode(JSON.stringify(this.current)).length});
+        if(action==='metrics')return Response.json({...this.stats,instance:this.instance,revision:this.current?.revision,snapshotBytes:encoder.encode(JSON.stringify(this.current)).length});
         if(this.current?.deleted&&action!=='delete')throw fault(404,'Program deleted');
         if((action==='seed'||action==='start')&&!this.current){
           const initial=await request.json();

@@ -1,0 +1,14 @@
+{
+  "environment": "staging",
+  "firebaseProject": "ssg-operate-v2-staging",
+  "hostingSite": "ssg-operate-v2-staging",
+  "workerName": "ssg-operate-v2-staging",
+  "cloudflareAccountId": "REPLACE_WITH_STAGING_ACCOUNT_ID",
+  "workersSubdomain": "REPLACE_WITH_WORKERS_DEV_SUBDOMAIN",
+  "firebaseWeb": {
+    "apiKey": "REPLACE_WITH_PUBLIC_FIREBASE_WEB_API_KEY",
+    "authDomain": "ssg-operate-v2-staging.firebaseapp.com",
+    "projectId": "ssg-operate-v2-staging",
+    "appId": "REPLACE_WITH_FIREBASE_WEB_APP_ID"
+  }
+}
