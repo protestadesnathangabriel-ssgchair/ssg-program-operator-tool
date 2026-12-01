@@ -20,7 +20,7 @@
   const authReady = new Promise(resolve => { authReadyResolve = resolve; });
   auth.onAuthStateChanged(user => authReadyResolve(user));
 
-  // Only public saved records and an account-scoped role hint are cached here.
+  // Saved records and role hints are cached under the active account.
   // Private live drafts and the editable queue live in the program-scoped IndexedDB store.
   function cacheRead(key){
     try{return JSON.parse(window.sessionStorage.getItem('ssg-cache:'+key)||'null');}
@@ -51,10 +51,6 @@
     const access=await currentAccess();
     if(access.role!=='admin') throw err('AUTH_FORBIDDEN: Administrator access is required.','AUTH_FORBIDDEN');
     return access;
-  }
-  async function getAll(collection, max=5000){
-    const snap = await db.collection(collection).limit(max).get();
-    return snap.docs.map(d=>({id:d.id,...d.data()}));
   }
   function normTerms(value){
     return [...new Set(String(value||'').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}\s'-]/gu,' ').split(/\s+/).filter(t=>t.length>1))].slice(0,200);
@@ -93,12 +89,17 @@
   }
   async function getGuide(id){
     if(!id)return null;
-    if(offline())return cacheRead('saved:'+id);
+    const key='saved-v3:'+ (auth.currentUser?.uid||'public')+':'+id;
+    if(offline()){
+      const saved=cacheRead(key);
+      if(saved?.type==='PROGRAM_SEQUENCE'&&(!auth.currentUser||!['officer','admin'].includes(cacheRead('role:'+auth.currentUser.uid))))return null;
+      return saved;
+    }
     const snap=await db.collection('guides').doc(String(id)).get();
     if(!snap.exists) return null;
     let canEdit=false; try { canEdit=(await currentAccess()).role!=='viewer'; } catch(e) {}
     const g={...snap.data(),id:snap.id,isOwner:canEdit,canEdit};
-    cacheWrite('saved:'+id,g);
+    cacheWrite(key,g);
     return g;
   }
   function newId(prefix){return String(prefix||'ID')+'_'+crypto.randomUUID().replace(/-/g,'').slice(0,14);}
@@ -180,12 +181,14 @@
     switch(method){
       case 'getBootstrap': return {appName:'SSG PROGRAM FLOW / TECH GUIDE BUILDER',appUrl:location.origin+location.pathname,databaseId:'firestore',timezone:'Asia/Manila'};
       case 'getGuides': {
-        if(offline())return cacheRead('guide-list')||[];
-        const rows=await getAll('guides',1000);
         let role='viewer'; try { role=(await currentAccess()).role; } catch(e) {}
         const canEdit=role!=='viewer';
+        const key='guide-list-v3:'+(auth.currentUser?.uid||'public');
+        if(offline())return (cacheRead(key)||[]).filter(guide=>canEdit||guide.type!=='PROGRAM_SEQUENCE');
+        const query=canEdit?db.collection('guides'):db.collection('guides').where('type','==','PROGRAM_FLOW');
+        const rows=(await query.limit(1000).get()).docs.map(document=>({id:document.id,...document.data()}));
         const results=rows.map(g=>({...g,isOwner:canEdit,canEdit})).sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
-        cacheWrite('guide-list',results.map(({id,title,eventDate,type,updatedAt})=>({id,title,eventDate,type,updatedAt})));
+        cacheWrite(key,results.map(({id,title,eventDate,type,updatedAt})=>({id,title,eventDate,type,updatedAt})));
         return results;
       }
       case 'submitOfficerRequest': {
@@ -281,11 +284,8 @@
       }
       case 'deleteGuide': {
         const id=String(a[0]||''); if(!id) throw err('Guide ID is required.');
-        const {role}=await currentAccess();
-        await db.collection('guides').doc(id).delete();
-        if(role==='admin'&&window.SSGFirebase.live){
-          await window.SSGFirebase.live.cleanupOrphan(id).catch(error=>console.warn('Live cleanup:',error.code));
-        }
+        if(!window.SSGFirebase.live)throw err('Live service is required to delete a program.');
+        await window.SSGFirebase.live.deleteProgram(id);
         return {success:true,message:'Guide deleted successfully.'};
       }
       case 'getCPFCTemplate': return getCPFCTemplate();
@@ -382,8 +382,9 @@
     }).catch(fail);
     return ()=>{cancelled=true;clearTimeout(timer);stop?.();};
   }
+  const liveEndpoint=emulator?'http://127.0.0.1:8787/':window.SSG_LIVE_URL;
   window.SSGFirebase={
-    ...(window.SSGLiveFirestore ? {live:SSGLiveFirestore.create(db,auth,firebase)} : {}),
+    ...(liveEndpoint&&window.SSGLiveWorker?{live:SSGLiveWorker.create(liveEndpoint,auth)}:{}),
     // Keep the known-working Firebase popup sign-in flow. Redirect sign-in on
     // GitHub Pages can fail on mobile browsers that block third-party storage.
     signIn:async()=>{
@@ -408,7 +409,6 @@
     subscribeGuide:(guideId,onNext,onError)=>{
       let unsubscribe=null, cancelled=false;
       const fail=typeof onError==='function'?onError:(e=>console.error('Guide live-sync error:',e));
-      // Saved guides are intentionally public read-only per Firestore Rules.
       Promise.resolve().then(()=>{
         if(cancelled)return;
         unsubscribe=db.collection('guides').doc(String(guideId)).onSnapshot(snap=>{

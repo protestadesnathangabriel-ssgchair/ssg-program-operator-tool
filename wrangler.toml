@@ -1,0 +1,32 @@
+name = "ssg-operate-live"
+main = "worker/index.mjs"
+compatibility_date = "2025-09-01"
+workers_dev = false
+
+[vars]
+ENVIRONMENT = "production"
+FIREBASE_PROJECT = ""
+FIREBASE_WEB_API_KEY = ""
+FRONTEND_ORIGIN = ""
+
+[[durable_objects.bindings]]
+name = "PROGRAMS"
+class_name = "LiveProgram"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LiveProgram"]
+
+[env.local]
+name = "ssg-operate-live-local"
+workers_dev = false
+
+[env.local.vars]
+ENVIRONMENT = "local"
+FIREBASE_PROJECT = "demo-ssg-step4"
+FIREBASE_WEB_API_KEY = "demo-api-key"
+FRONTEND_ORIGIN = "http://127.0.0.1:8764"
+
+[[env.local.durable_objects.bindings]]
+name = "PROGRAMS"
+class_name = "LiveProgram"

@@ -878,8 +878,8 @@ html[data-ssg-layout="phone"] .ssg-dashboard-columns{grid-template-columns:minma
 <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore-compat.js"></script>
 <script src="./guide-order.js"></script>
 <script src="./live-model.js"></script>
-<script src="./live-schema.js"></script>
-<script src="./live-firestore.js"></script>
+<script src="./live-config.js"></script>
+<script src="./live-worker.js"></script>
 <script src="./live-client.js"></script>
 <script src="./live-dom.js"></script>
 <script src="./live-clock.js"></script>
@@ -1273,7 +1273,7 @@ function getStoredAuth(){
     const msg=Object.assign({type:type,commandId:commandId},payload||{});
     markPresenterCommand(commandId);
     sendPresenterChannel(msg);
-    try{ window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),'*'); }catch(err){}
+    try{ window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),location.origin); }catch(err){}
     return msg;
   }
   function sendToPresenterMode(mode,type,payload){
@@ -1285,7 +1285,7 @@ function getStoredAuth(){
     // ever activating/focusing either window.
     sendPresenterChannel(msg);
     // The main app relays timer/active-item messages to the display window.
-    try{ window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),'*'); }catch(err){}
+    try{ window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),location.origin); }catch(err){}
     return msg;
   }
   function init(){
@@ -3721,6 +3721,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
   }
 
   function onPresenterMessage(e){
+    if(e.origin!==location.origin)return;
     const d=e.data||{};
     if(!d||d.ssgPresenter!==true)return;
     if(d.type==='ready'){
@@ -3730,22 +3731,22 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     }
     if(!markPresenterCommand(d.commandId)) return;
     if(d.type==='timerUpdate' || d.type==='timerState'){
-      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'timerState',payload:d.payload,commandId:d.commandId},'*');
+      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'timerState',payload:d.payload,commandId:d.commandId},location.origin);
       return;
     }
     if(d.type==='activeItem'){
-      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'activeItem',payload:d.payload,commandId:d.commandId},'*');
+      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'activeItem',payload:d.payload,commandId:d.commandId},location.origin);
       return;
     }
     if(d.type==='displayKey'){
-      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'displayKey',key:d.key,commandId:d.commandId},'*');
+      if(state.displayWindow && !state.displayWindow.closed) state.displayWindow.postMessage({ssgPresenter:true,type:'displayKey',key:d.key,commandId:d.commandId},location.origin);
       return;
     }
   }
   function sendPresenterState(win){
     if(!win||win.closed)return;
-    win.postMessage({ssgPresenter:true,type:'targetState',target:state.promptTarget,commandId:presenterCommandId()},'*');
-    if(state.guide?.id) win.postMessage({ssgPresenter:true,type:'guide',guide:state.guide},'*');
+    win.postMessage({ssgPresenter:true,type:'targetState',target:state.promptTarget,commandId:presenterCommandId()},location.origin);
+    if(state.guide?.id) win.postMessage({ssgPresenter:true,type:'guide',guide:state.guide},location.origin);
   }
 /* DISPLAY */
   const displayState={guide:null,target:'display',scrolling:false,speed:3,zoom:100,raf:null,activeItemId:'',timer:null,followUid:'',followUnsubscribe:null,operatorPublishTimer:null,lastMirrorHtml:null,lastMirrorTimerHtml:null,lastMirrorTimerClass:null};
@@ -3915,6 +3916,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     document.body.innerHTML=`<div class="display-shell production-display"><main class="display-main"><div id="displayContent" class="display-scroll" tabindex="0" aria-label="Program script"><div id="displayZoomContent" class="display-zoom-content">Loading program…</div></div>${productionFooter(!viewOnly)}</main></div>`;
     startProductionFooter();
     window.addEventListener('message',e=>{
+      if(e.origin!==location.origin)return;
       const d=e.data||{};
       if(d.ssgPresenter!==true)return;
       if(!SSGFirebase.live&&d.type==='guide'&&d.guide?.id===APP_CONFIG.guideId&&!followUid&&!followGuide){
@@ -3957,7 +3959,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
         handleDisplayKey(key);
       }
     },{capture:true});
-    window.opener?.postMessage({ssgPresenter:true,type:'ready',mode:'display'},'*');
+    window.opener?.postMessage({ssgPresenter:true,type:'ready',mode:'display'},location.origin);
   }
   function renderDisplay(options={}){
     const g=displayState.guide; if(!g)return;
@@ -4062,7 +4064,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     const msg={type:'displayMirrorState',commandId:commandId,payload:payload};
     markPresenterCommand(commandId);
     sendPresenterChannel(msg);
-    try{window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),'*');}catch(err){}
+    try{window.opener?.postMessage(Object.assign({ssgPresenter:true},msg),location.origin);}catch(err){}
   }
   function applyDisplayZoom(){const el=document.getElementById('displayZoomContent');if(el)el.style.zoom=(displayState.zoom/100);}
   function handleDisplayKey(key){

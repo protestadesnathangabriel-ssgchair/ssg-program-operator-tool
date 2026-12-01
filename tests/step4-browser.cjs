@@ -5,7 +5,9 @@ const {join}=require('node:path');
 const {performance}=require('node:perf_hooks');
 const {chromium}=require('playwright');
 const {initializeTestEnvironment}=require('@firebase/rules-unit-testing');
-const {doc,setDoc,onSnapshot,collection}=require('firebase/firestore');
+const {doc,setDoc}=require('firebase/firestore');
+require('../live-model.js');
+const worker='http://127.0.0.1:8787/';
 
 const base='http://127.0.0.1:8764/';
 const fixtureId=crypto.randomUUID().slice(0,8);
@@ -25,7 +27,7 @@ async function signUp(label){
   });
   const result=await response.json();
   assert(response.ok,JSON.stringify(result.error));
-  return {email,uid:result.localId};
+  return {email,uid:result.localId,token:result.idToken};
 }
 const editorUrl=id=>base+'?guideId='+id;
 const promptUrl=id=>base+'?mode=display&guideId='+id;
@@ -66,7 +68,7 @@ const caseRun=async(name,run)=>{
     },clockSkew);
     await context.route('**/*',route=>{
       const url=new URL(route.request().url());
-      if(url.hostname==='127.0.0.1'&&['8764','8187','9199'].includes(url.port))return route.continue();
+      if(url.hostname==='127.0.0.1'&&['8764','8187','9199','8787'].includes(url.port))return route.continue();
       const name=url.pathname.split('/').at(-1);
       if(url.hostname==='www.gstatic.com'&&sdk[name])return route.fulfill({contentType:'application/javascript',body:sdk[name]});
       return route.fulfill({status:200,body:''});
@@ -265,30 +267,42 @@ const caseRun=async(name,run)=>{
     await caseRun(eventSeconds?'Representative event workload':process.env.SSG_STEP4_QUICK?'Quick remote latency sample':'Sustained editing for 60 seconds with remote latency measurements',async()=>{
       const repetitions=eventSeconds?eventSeconds*10:process.env.SSG_STEP4_QUICK?24:660;
       const duration=eventSeconds?eventSeconds*1000:process.env.SSG_STEP4_QUICK?2500:61000;
-      const field='notes';
+      const field=SSGLiveModel.fieldKey(['item','take-6','notes']);
+      async function stats(){
+        const response=await fetch(worker+'programs/'+program+'/metrics',{headers:{Authorization:'Bearer '+bob.token}});
+        assert.equal(response.status,200);
+        return response.json();
+      }
       const listeners=[];
       const listenersReady=[];
       const observers=eventSeconds?2:process.env.SSG_STEP4_QUICK?0:17;
       for(let index=0;index<observers;index++){
-        const db=env.authenticatedContext(bob.uid).firestore();
-        const reading={deliveries:0,revision:0,callbacks:0,metadataOnly:0,initialDocs:0,bytes:0};
-        let ready;
-        listenersReady.push(new Promise(resolve=>{ready=resolve;}));
-        reading.close=onSnapshot(collection(db,'livePrograms',program,'state'),{includeMetadataChanges:true},snapshot=>{
-          const changes=snapshot.docChanges();
-          if(!reading.callbacks)reading.initialDocs=changes.length;
+        const reading={deliveries:0,revision:0,callbacks:0,initialDocs:0,bytes:0};
+        let ready,reject;
+        listenersReady.push(new Promise((resolve,fail)=>{ready=resolve;reject=fail;}));
+        const ws=new WebSocket('ws://127.0.0.1:8787/programs/'+program+'/socket',['ssg-live-v1',bob.token]);
+        ws.addEventListener('error',()=>reject(Error('Observer socket rejected')));
+        ws.addEventListener('message',event=>{
+          const message=JSON.parse(event.data);
           reading.callbacks++;
-          if(!changes.length)reading.metadataOnly++;
-          reading.deliveries+=changes.length;
-          reading.bytes+=changes.reduce((total,change)=>total+Buffer.byteLength(JSON.stringify(change.doc.data())),0);
-          reading.revision=snapshot.docs.find(document=>document.id==='head')?.data().revision||0;
-          reading.notes=snapshot.docs.find(document=>document.id==='i_take-6')?.data().fields?.[field]?.value;
-          ready();
-        },error=>console.error('Simulated listener:',error.code));
+          reading.bytes+=Buffer.byteLength(event.data);
+          if(message.type==='snapshot'){
+            reading.revision=message.state.revision;
+            reading.notes=message.state.fields[field]?.value;
+            reading.initialDocs++;
+            ready();
+          }else if(message.type==='delta'){
+            assert.equal(message.revision,reading.revision+1);
+            reading.revision=message.revision;
+            if(message.fields?.[field])reading.notes=message.fields[field].value;
+            reading.deliveries++;
+          }
+        });
+        reading.close=()=>ws.close();
         listeners.push(reading);
       }
       await Promise.race([Promise.all(listenersReady),sleep(12000).then(()=>assert(listeners.every(entry=>entry.revision>0),'Simulated readers did not connect'))]);
-      const baseRevision=await a.evaluate(id=>firebase.firestore().collection('livePrograms').doc(id).collection('state').doc('head').get().then(s=>s.data().revision),program);
+      const beforeStats=await stats();
       const initial=performance.now(), sample=[];
       const sampledEvery=eventSeconds?80:process.env.SSG_STEP4_QUICK?6:15;
       let totalInputs=0;
@@ -315,9 +329,11 @@ const caseRun=async(name,run)=>{
       await waiting(editorStatus(a),'Live');
       await c.waitForFunction(final=>document.querySelectorAll('.seq-unified-input')[6]?.value===final,finalValue);
       assert(metrics.latencyMs.length>=sample.length*.90);
-      const state=await a.evaluate(id=>firebase.firestore().collection('livePrograms').doc(id).collection('state').doc('head').get().then(s=>s.data()),program);
+      const state=await stats();
+      metrics.runtime=Object.fromEntries(['sqliteReads','sqliteWrites','accepted','received','sent','deltaBytes','checkpoints','sockets'].map(key=>[key,state[key]-beforeStats[key]]));
+      metrics.snapshotBytes=state.snapshotBytes;
       metrics.revision=state.revision;
-      metrics.stressRevisions=state.revision-baseRevision;
+      metrics.stressRevisions=state.revision-beforeStats.revision;
       metrics.editorInputs=totalInputs;
       metrics.inputDutyCycle=totalInputs/repetitions;
       metrics.intendedInputIntervalMs=Math.round(duration/repetitions);
@@ -326,10 +342,9 @@ const caseRun=async(name,run)=>{
       while(listeners.some(entry=>entry.revision!==state.revision)&&performance.now()<until)await sleep(100);
       assert(listeners.every(entry=>entry.revision===state.revision&&entry.notes===finalValue));
       metrics.concurrentClients=3+listeners.length;
-      metrics.simulatedDocumentDeliveries=listeners.reduce((sum,entry)=>sum+entry.deliveries,0);
+      metrics.observerDeltaMessages=listeners.reduce((sum,entry)=>sum+entry.deliveries,0);
       metrics.observerCallbacks=listeners.reduce((sum,entry)=>sum+entry.callbacks,0);
-      metrics.observerMetadataOnlyCallbacks=listeners.reduce((sum,entry)=>sum+entry.metadataOnly,0);
-      metrics.observerInitialDocuments=listeners.reduce((sum,entry)=>sum+entry.initialDocs,0);
+      metrics.observerInitialSnapshots=listeners.reduce((sum,entry)=>sum+entry.initialDocs,0);
       metrics.observerJsonBytes=listeners.reduce((sum,entry)=>sum+entry.bytes,0);
       for(const entry of listeners)entry.close();
     });
