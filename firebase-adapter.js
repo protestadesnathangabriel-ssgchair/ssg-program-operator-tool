@@ -4,23 +4,43 @@
  */
 (function(){
   const firebaseConfig = {"apiKey": "AIzaSyBz6tu7JPunkwCMefhXqUi8Ivyge__q19c", "authDomain": "ssg-program-operator-tool.firebaseapp.com", "projectId": "ssg-program-operator-tool", "storageBucket": "ssg-program-operator-tool.firebasestorage.app", "messagingSenderId": "1096917988080", "appId": "1:1096917988080:web:a3179839eeea51f81b4835", "measurementId": "G-MMGHEVN9PL"};
-  if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+  const emulator=window.location?.hostname==='127.0.0.1' && window.SSG_STEP4_EMULATOR===true;
+  if (!firebase.apps.length) firebase.initializeApp(emulator
+    ? {apiKey:'demo-api-key',projectId:'demo-ssg-step4',authDomain:'demo-ssg-step4.local'}
+    : firebaseConfig);
   const auth = firebase.auth();
   const db = firebase.firestore();
+  if(emulator){
+    auth.useEmulator('http://127.0.0.1:9199',{disableWarnings:true});
+    db.useEmulator('127.0.0.1',8187);
+  }
   const provider = new firebase.auth.GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   let authReadyResolve;
   const authReady = new Promise(resolve => { authReadyResolve = resolve; });
   auth.onAuthStateChanged(user => authReadyResolve(user));
 
+  // Only public saved records and an account-scoped role hint are cached here.
+  // Private live drafts and the editable queue live in the program-scoped IndexedDB store.
+  function cacheRead(key){
+    try{return JSON.parse(window.sessionStorage.getItem('ssg-cache:'+key)||'null');}
+    catch{return null;}
+  }
+  function cacheWrite(key,value){
+    try{window.sessionStorage.setItem('ssg-cache:'+key,JSON.stringify(value));}catch{}
+  }
+  function offline(){return window.navigator?.onLine===false;}
   function err(message, code='APP_ERROR'){ const e=new Error(message); e.code=code; return e; }
   async function currentAccess(){
     await authReady;
     const user = auth.currentUser;
     if(!user||user.isAnonymous) throw err('AUTH_REQUIRED: Sign in with Google first.','AUTH_REQUIRED');
-    const snap = await db.collection('users').doc(user.uid).get();
-    const role = snap.exists ? String(snap.data().role||'').toLowerCase() : '';
-    return {user, role:['officer','admin'].includes(role)?role:'viewer'};
+    if(offline())return {user,role:cacheRead('role:'+user.uid)||'viewer'};
+    const snap=await db.collection('users').doc(user.uid).get();
+    const value=String(snap.data()?.role||'').toLowerCase();
+    const role=['officer','admin'].includes(value)?value:'viewer';
+    if(!snap.metadata?.fromCache)cacheWrite('role:'+user.uid,role);
+    return {user,role};
   }
   async function requireOfficer(){
     const access=await currentAccess();
@@ -72,12 +92,14 @@
     return out;
   }
   async function getGuide(id){
-    if(!id) return null;
+    if(!id)return null;
+    if(offline())return cacheRead('saved:'+id);
     const snap=await db.collection('guides').doc(String(id)).get();
     if(!snap.exists) return null;
     let canEdit=false; try { canEdit=(await currentAccess()).role!=='viewer'; } catch(e) {}
-    const g=snap.data();
-    return {...g,id:snap.id,isOwner:canEdit,canEdit};
+    const g={...snap.data(),id:snap.id,isOwner:canEdit,canEdit};
+    cacheWrite('saved:'+id,g);
+    return g;
   }
   function newId(prefix){return String(prefix||'ID')+'_'+crypto.randomUUID().replace(/-/g,'').slice(0,14);}
   function getCPFCTemplate() {
@@ -158,10 +180,13 @@
     switch(method){
       case 'getBootstrap': return {appName:'SSG PROGRAM FLOW / TECH GUIDE BUILDER',appUrl:location.origin+location.pathname,databaseId:'firestore',timezone:'Asia/Manila'};
       case 'getGuides': {
+        if(offline())return cacheRead('guide-list')||[];
         const rows=await getAll('guides',1000);
         let role='viewer'; try { role=(await currentAccess()).role; } catch(e) {}
         const canEdit=role!=='viewer';
-        return rows.map(g=>({...g,isOwner:canEdit,canEdit})).sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
+        const results=rows.map(g=>({...g,isOwner:canEdit,canEdit})).sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||'')));
+        cacheWrite('guide-list',results.map(({id,title,eventDate,type,updatedAt})=>({id,title,eventDate,type,updatedAt})));
+        return results;
       }
       case 'submitOfficerRequest': {
         const {user,role}=await currentAccess();
@@ -201,14 +226,14 @@
       }
       case 'getGuide': return await getGuide(a[0]);
       case 'publishOperatorState': {
-        const {user,role}=await requireOfficer();
+        const {user}=await requireOfficer();
         const payload=a[0]||{};
         const guideId=String(payload.guideId||'');
         if(!guideId) throw err('A saved guide is required before publishing live status.');
         const state=payload.state&&typeof payload.state==='object'?payload.state:{};
         await db.collection('operatorSessions').doc(user.uid).set({
-          uid:user.uid, guideId, operatorName:String(user.displayName||user.email||'SSG Officer'),
-          email:String(user.email||''), role, online:true, state,
+          uid:user.uid, guideId, operatorName:String(user.displayName||'SSG Officer'),
+          online:true, state,
           updatedAt:firebase.firestore.FieldValue.serverTimestamp()
         },{merge:true});
         return {success:true};
@@ -223,7 +248,7 @@
         if(!guideId) return [];
         const snap=await db.collection('operatorSessions').where('guideId','==',guideId).get();
         const now=Date.now();
-        return snap.docs.map(d=>({uid:d.id,...d.data()})).filter(x=>x.online===true&&x.updatedAt&&typeof x.updatedAt.toMillis==='function'&&(now-x.updatedAt.toMillis())<15000).map(x=>({uid:x.uid,operatorName:x.operatorName||x.email||'Online operator',email:x.email||'',guideId:x.guideId,updatedAt:x.updatedAt?.toMillis?.()||0}));
+        return snap.docs.map(d=>({uid:d.id,...d.data()})).filter(x=>x.online===true&&x.updatedAt&&typeof x.updatedAt.toMillis==='function'&&(now-x.updatedAt.toMillis())<45000).map(x=>({uid:x.uid,operatorName:x.operatorName||x.email||'Online operator',email:x.email||'',guideId:x.guideId,updatedAt:x.updatedAt?.toMillis?.()||0}));
       }
       case 'publishGuideDraft': {
         const {user}=await requireOfficer();
@@ -256,7 +281,11 @@
       }
       case 'deleteGuide': {
         const id=String(a[0]||''); if(!id) throw err('Guide ID is required.');
+        const {role}=await currentAccess();
         await db.collection('guides').doc(id).delete();
+        if(role==='admin'&&window.SSGFirebase.live){
+          await window.SSGFirebase.live.cleanupOrphan(id).catch(error=>console.warn('Live cleanup:',error.code));
+        }
         return {success:true,message:'Guide deleted successfully.'};
       }
       case 'getCPFCTemplate': return getCPFCTemplate();
@@ -330,7 +359,31 @@
   window.google=window.google||{};
   window.google.script=window.google.script||{};
   Object.defineProperty(window.google.script,'run',{configurable:true,get:makeRunner});
+  function observePresence(reference,extract,receive,onError){
+    let stop,timer,cancelled=false;
+    const fail=error=>{
+      clearTimeout(timer);
+      receive([]);
+      if(onError)onError(error);
+    };
+    const publish=rows=>{
+      clearTimeout(timer);
+      if(cancelled)return;
+      const now=Date.now();
+      const current=rows.filter(row=>row.online===true&&(row.updatedAt?.toMillis?.()||0)+45000>now);
+      receive(current);
+      if(current.length){
+        const next=Math.min(...current.map(row=>row.updatedAt.toMillis()+45000));
+        timer=setTimeout(()=>publish(current),Math.max(1,next-now));
+      }
+    };
+    currentAccess().then(()=>{
+      if(!cancelled)stop=reference.onSnapshot(snapshot=>publish(extract(snapshot)),fail);
+    }).catch(fail);
+    return ()=>{cancelled=true;clearTimeout(timer);stop?.();};
+  }
   window.SSGFirebase={
+    ...(window.SSGLiveFirestore ? {live:SSGLiveFirestore.create(db,auth,firebase)} : {}),
     // Keep the known-working Firebase popup sign-in flow. Redirect sign-in on
     // GitHub Pages can fail on mobile browsers that block third-party storage.
     signIn:async()=>{
@@ -340,34 +393,17 @@
     },
     signOut:()=>auth.signOut(),
     onReady:callback=>authReady.then(callback),
-    // Cross-account real-time subscription for the currently displayed guide.
+    onIdentityChange:callback=>auth.onAuthStateChanged(callback),
     listOnlineOperators:(guideId,onNext,onError)=>{
-      let unsubscribe=null,cancelled=false;
-      const fail=typeof onError==='function'?onError:(e=>console.error('Operator list error:',e));
-      Promise.resolve().then(currentAccess).then(()=>{
-        if(cancelled)return;
-        unsubscribe=db.collection('operatorSessions').where('guideId','==',String(guideId)).onSnapshot(snap=>{
-          const now=Date.now();
-          const rows=snap.docs.map(d=>({uid:d.id,...d.data()})).filter(x=>x.online===true&&x.updatedAt&&typeof x.updatedAt.toMillis==='function'&&(now-x.updatedAt.toMillis())<15000).map(x=>({uid:x.uid,operatorName:x.operatorName||x.email||'Online operator',email:x.email||'',guideId:x.guideId,updatedAt:x.updatedAt?.toMillis?.()||0}));
-          if(typeof onNext==='function')onNext(rows);
-        },fail);
-      }).catch(fail);
-      return ()=>{cancelled=true;if(unsubscribe)unsubscribe();};
+      const query=db.collection('operatorSessions').where('guideId','==',String(guideId));
+      return observePresence(query,snapshot=>snapshot.docs.map(document=>({uid:document.id,...document.data()})),
+        rows=>onNext(rows.map(row=>({uid:row.uid,operatorName:row.operatorName||'Online operator',guideId:row.guideId,
+          updatedAt:row.updatedAt.toMillis()}))),onError);
     },
     subscribeOperatorSession:(uid,onNext,onError)=>{
-      let unsubscribe=null,cancelled=false;
-      const fail=typeof onError==='function'?onError:(e=>console.error('Operator session error:',e));
-      Promise.resolve().then(currentAccess).then(()=>{
-        if(cancelled)return;
-        unsubscribe=db.collection('operatorSessions').doc(String(uid)).onSnapshot(snap=>{
-          if(!snap.exists){if(typeof onNext==='function')onNext(null);return;}
-          const session={uid:snap.id,...snap.data()};
-          const stamp=session.updatedAt&&typeof session.updatedAt.toMillis==='function'?session.updatedAt.toMillis():0;
-          if(!session.online||!stamp||Date.now()-stamp>15000){if(typeof onNext==='function')onNext(null);return;}
-          if(typeof onNext==='function')onNext(session);
-        },fail);
-      }).catch(fail);
-      return ()=>{cancelled=true;if(unsubscribe)unsubscribe();};
+      const ref=db.collection('operatorSessions').doc(String(uid));
+      return observePresence(ref,snapshot=>snapshot.exists?[{uid:snapshot.id,...snapshot.data()}]:[],
+        rows=>onNext(rows[0]||null),onError);
     },
     subscribeGuide:(guideId,onNext,onError)=>{
       let unsubscribe=null, cancelled=false;

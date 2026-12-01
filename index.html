@@ -873,10 +873,15 @@ html[data-ssg-layout="phone"] .ssg-dashboard-columns{grid-template-columns:minma
 <script>
   window.SSG_APP_CONFIG = { mode: new URLSearchParams(location.search).get('mode') || 'main', guideId: new URLSearchParams(location.search).get('guideId') || '', appUrl: location.origin + location.pathname };
 </script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore-compat.js"></script>
 <script src="./guide-order.js"></script>
+<script src="./live-model.js"></script>
+<script src="./live-firestore.js"></script>
+<script src="./live-client.js"></script>
+<script src="./live-dom.js"></script>
+<script src="./live-clock.js"></script>
 <script src="./firebase-adapter.js"></script>
 <script src="./program-flow-export.js"></script>
 <script src="./program-sequence-export.js"></script>
@@ -1234,7 +1239,7 @@ function getStoredAuth(){
     if(APP_CONFIG.mode==='host'){
       if(d.type==='timerState'){
         displayState.timer=d.payload;displayState.timerReceivedAt=Date.now();renderDisplayTimer();
-      }else if(d.type==='guide' && d.guide && String(d.guide.id||'')===String(APP_CONFIG.guideId||'')){
+      }else if(!SSGFirebase.live && d.type==='guide' && d.guide && String(d.guide.id||'')===String(APP_CONFIG.guideId||'')){
         // Keep Host View live while preserving its current scroll position.
         const area=$('displayContent');
         const oldTop=area?area.scrollTop:0;
@@ -1246,7 +1251,7 @@ function getStoredAuth(){
         if(refreshedArea) refreshedArea.scrollTop=oldTop;
       }
     }else if(APP_CONFIG.mode==='display'){
-      if(d.type==='guide' && d.guide?.id===APP_CONFIG.guideId){
+      if(!SSGFirebase.live && d.type==='guide' && d.guide?.id===APP_CONFIG.guideId){
         displayState.guide=d.guide;
         renderDisplay({preserveScroll:true});
         cueState.guide=d.guide;
@@ -1357,6 +1362,18 @@ function getStoredAuth(){
 
         function startAuthenticatedApp(){
     document.body.classList.remove('auth-locked');
+    workspaceClientId();
+    stopIdentityWatch?.();
+    stopIdentityWatch=SSGFirebase.onIdentityChange?.(user=>{
+      if(state.auth?.token&&state.auth.token!==user?.uid){
+        closeLiveEditors();
+        SSGTech.close();
+        clearAuth();
+        state.guide=null;
+        state.guides=[];
+        showLoginGate('Account changed. Sign in to continue.');
+      }
+    });
     // Enter the app immediately. Non-critical data loads in the background.
     renderShell();
   setupSsgResponsiveShell();
@@ -1383,6 +1400,8 @@ function getStoredAuth(){
 
   function logoutClient(){
     SSGTech.close();
+    stopIdentityWatch?.();
+    closeLiveEditors();
     const token=state.auth?.token||getStoredAuth()?.token;
     if(token) window.SSGFirebase.signOut().catch(()=>{});
     try{localStorage.removeItem(AUTH_STORAGE_KEY);}catch(err){}
@@ -1539,11 +1558,12 @@ function getStoredAuth(){
     $('pageTitle').textContent=pageInfo[page][0]; $('pageSubtitle').textContent=pageInfo[page][1];
     if(page==='tech') SSGTech.open($('page-tech'),state.guides||[],window.SSGFirebase,chooseOnlineOperator);
     if(page==='home') renderHome();
-    if(page==='editor' || page==='sequence') renderEditor();
+    if(page==='editor' || page==='sequence'){renderEditor();activateLiveEditor();}
     if(page==='prompt'||page==='host') renderPromptPage(page);
     if(page==='libraries') renderLibraries();
     if(page==='lyrics') renderLyricsPage();
     if(page==='admin') renderAdminRequestsPage();
+    retireIdleEditors();
   }
 
   function renderLibraries(){
@@ -1618,6 +1638,7 @@ function getStoredAuth(){
     showToast('Loading guides...');
     safeRun('getGuides',[],guides=>{
       state.guides=guides||[]; hideToast();
+      if(state.page==='tech')SSGTech.updateGuides(state.guides);
       if(APP_CONFIG.mode==='share' && APP_CONFIG.guideId){
         const shared=state.guides.find(g=>String(g.id)===String(APP_CONFIG.guideId));
         if(shared){renderSharedGuideLanding(shared);return;}
@@ -1630,7 +1651,7 @@ function getStoredAuth(){
       renderHome();
       if(openId){
         const match=state.guides.find(g=>String(g.id)===String(openId));
-        if(match) editGuide(match.id);
+        if(match||canEditWorkspace())editGuide(match?.id||openId);
       }
     });
   }
@@ -1849,6 +1870,9 @@ function getStoredAuth(){
       <div class="toolbar">
         <div class="toolbar-left">
           <button class="btn" onclick="createBlankGuide()">Blank</button><button class="btn" onclick="loadTemplateIntoEditor()">Use CP/FC Template</button><span id="guideSaveStatus" class="save-status">Not saved yet</span>
+        <span id="guideLiveStatus" class="save-status" role="status">Local draft</span>
+        <button id="guideLiveRecovery" type="button" class="btn small" onclick="downloadLiveRecovery()" hidden>Download edits</button>
+        <button id="guideLiveDismiss" type="button" class="btn small" onclick="dismissLiveConflict()" hidden>Discard conflict</button>
         </div>
         <div class="toolbar-right">
           <button class="btn" type="button" onclick="openCurrentTech()">Onsite Tech View</button><button class="btn" type="button" onclick="openFlowWordExport()">Export to Word</button><button class="btn primary" onclick="saveGuideClient()">Save Guide</button>
@@ -1892,7 +1916,7 @@ function getStoredAuth(){
     renderSections();
     renderLivePreview();
     setupLivePreviewListener();
-    updateGuideSaveStatus(state.guide?.updatedAt ? savedGuideLabel(state.guide.updatedAt) : "Not saved yet");
+    updateGuideSaveStatus(state.guide?.updatedAt ? 'Saved' : "Not saved yet");
   }
 
 
@@ -1963,7 +1987,10 @@ function getStoredAuth(){
     if(!g.sections[0].items)g.sections[0].items=[];
     state.guide=g;
     $('page-editor').innerHTML=`
-      <div class="toolbar"><div class="toolbar-left"><button class="btn" onclick="createBlankGuide()">Switch to Program Flow</button></div><div class="toolbar-right"><span id="guideSaveStatus" class="save-status">Not saved yet</span><button class="btn primary" onclick="saveGuideClient()">Save Sequence</button></div></div>
+      <div class="toolbar"><div class="toolbar-left"><button class="btn" onclick="createBlankGuide()">Switch to Program Flow</button></div><div class="toolbar-right"><span id="guideSaveStatus" class="save-status">Not saved yet</span>
+        <span id="guideLiveStatus" class="save-status" role="status">Local draft</span>
+        <button id="guideLiveRecovery" type="button" class="btn small" onclick="downloadLiveRecovery()" hidden>Download edits</button>
+        <button id="guideLiveDismiss" type="button" class="btn small" onclick="dismissLiveConflict()" hidden>Discard conflict</button><button class="btn primary" onclick="saveGuideClient()">Save Sequence</button></div></div>
       <button class="btn preview-toggle" type="button" aria-expanded="false" aria-controls="sequencePreviewBody" onclick="toggleEditorPreview(this)">Show preview</button>
       <div class="editor-workspace sequence-editor-workspace preview-collapsed">
         <div class="editor-pane">
@@ -1994,7 +2021,7 @@ function getStoredAuth(){
     renderSequenceItems();
     renderSequencePreview();
     setupSequencePreviewListener();
-    updateGuideSaveStatus(state.guide?.updatedAt ? savedGuideLabel(state.guide.updatedAt) : "Not saved yet");
+    updateGuideSaveStatus(state.guide?.updatedAt ? 'Saved' : "Not saved yet");
   }
 
   function showSequenceKeyboardGuide(){ $('sequenceKeyboardGuideModal')?.classList.add('show'); }
@@ -2150,8 +2177,8 @@ function getStoredAuth(){
     setupSequenceMediaPicker(wrap);
     return wrap;
   }
-  function addSequenceItem(){syncSequenceGuide();state.guide.sections[0].items.push(sequenceItem(state.guide.sections[0].items.length));renderSequenceItems();renderSequencePreview();broadcastGuideToPresenter();scheduleGuideAutoSave();}
-  function removeSequenceItem(id){syncSequenceGuide();state.guide.sections[0].items=state.guide.sections[0].items.filter(i=>i.id!==id);renderSequenceItems();renderSequencePreview();broadcastGuideToPresenter();scheduleGuideAutoSave();}
+  function addSequenceItem(){syncSequenceGuide();state.guide.sections[0].items.push(sequenceItem(state.guide.sections[0].items.length));renderSequenceItems();renderSequencePreview();scheduleGuideAutoSave();}
+  function removeSequenceItem(id){syncSequenceGuide();state.guide.sections[0].items=state.guide.sections[0].items.filter(i=>i.id!==id);renderSequenceItems();renderSequencePreview();scheduleGuideAutoSave();}
   function renderSequencePreview(){
     const box=$('sequencePreviewBody'); if(!box||!state.guide)return;
     const g=state.guide, items=sequenceItems(g);
@@ -2452,95 +2479,152 @@ function getStoredAuth(){
     const g=state.guide;
     box.replaceChildren(SSGTech.table(g));
   }
-  let guideAutoSaveTimer=null;
-  let guideDraftPublishTimer=null;
-  let guideDraftPublishBusy=false;
-  let queuedGuideDraft=null;
-  function scheduleGuideDraftPublish(snapshot){
-    if(!snapshot?.id||!state.auth?.token)return;
-    clearTimeout(guideDraftPublishTimer);
-    guideDraftPublishTimer=setTimeout(()=>publishGuideDraftNow(snapshot),120);
+  const liveEditors=new Map();
+  let liveStore, liveClientIdentity, stopIdentityWatch;
+  function workspaceClientId(){
+    return liveClientIdentity ||= (async()=>{
+      let identifier=crypto.randomUUID();
+      try{
+        identifier=sessionStorage.getItem('ssg-live-client')||identifier;
+        if(navigator.locks){
+          const reserve=id=>new Promise((resolve,reject)=>{
+            navigator.locks.request('ssg-live-client:'+id,{ifAvailable:true},lock=>{
+              resolve(Boolean(lock));
+              // The document holds this lock for its lifetime. A duplicated tab must use a new ID.
+              if(lock)return new Promise(()=>{});
+            }).catch(reject);
+          });
+          if(!await reserve(identifier)){
+            identifier=crypto.randomUUID();
+            await reserve(identifier);
+          }
+        }
+        sessionStorage.setItem('ssg-live-client',identifier);
+      }catch{}
+      return identifier;
+    })();
   }
-  function publishGuideDraftNow(snapshot){
-    if(guideDraftPublishBusy){queuedGuideDraft=snapshot;return;}
-    guideDraftPublishBusy=true;
-    const finish=error=>{
-      guideDraftPublishBusy=false;
-      if(error)console.warn('Live editor draft publish failed:',error);
-      const queued=queuedGuideDraft;
-      queuedGuideDraft=null;
-      if(queued)publishGuideDraftNow(queued);
-    };
-    google.script.run.withSuccessHandler(()=>finish()).withFailureHandler(finish)
-      .apiCall('publishGuideDraft',[snapshot],state.auth?.token||'');
+  function retireIdleEditors(){
+    for(const [id,entry] of liveEditors){
+      if(editorVisible(id)||entry.connection.pending()||entry.checkpointTimer||entry.status!=='Live')continue;
+      entry.connection.close();
+      liveEditors.delete(id);
+    }
   }
-  let guideAutoSaveBusy=false;
-  let queuedGuideSave=null;
-  let guideAutoSaveSnapshotHash='';
-  function savedGuideLabel(value){
-    const date=new Date(value);
-    if(!value||!Number.isFinite(date.getTime()))return 'Saved';
-    return 'Saved '+new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',hour:'numeric',minute:'2-digit',hour12:true}).format(date);
+  function editorVisible(id){
+    return state.guide?.id===id&&$('page-editor')?.classList.contains('active');
+  }
+  function closeLiveEditors(){
+    for(const entry of liveEditors.values()){
+      clearTimeout(entry.checkpointTimer);
+      entry.connection.close();
+    }
+    liveEditors.clear();
   }
   function updateGuideSaveStatus(message,kind){
     const el=$('guideSaveStatus');
     if(!el)return;
-    el.textContent=message||'';
+    el.textContent=message;
     el.className='save-status '+(kind||'');
   }
-  function scheduleGuideAutoSave(){
-    if(!state.guide?.id||!$('page-editor')?.classList.contains('active'))return;
+  function renderLiveStatus(entry){
+    const status=$('guideLiveStatus');
+    if(!status)return;
+    status.textContent=entry?.status||'Local draft · save to go live';
+    $('guideLiveRecovery').hidden=!(entry&&['Conflict','Sync failed','Offline','Local storage unavailable'].includes(entry.status));
+    $('guideLiveDismiss').hidden=entry?.status!=='Conflict';
+  }
+  function downloadLiveRecovery(){
+    const entry=liveEditors.get(state.guide?.id);
+    if(!entry)return;
+    downloadBlobFile(new Blob([JSON.stringify(entry.connection.recovery(),null,2)],{type:'application/json'}),'ssg-live-recovery.json');
+  }
+  function dismissLiveConflict(){
+    const entry=liveEditors.get(state.guide?.id);
+    if(entry&&confirm('Discard the conflicting local values? Download a recovery copy first if you need them.'))entry.connection.dismissConflict();
+  }
+  function editorGuideUpdate(entry,guide){
+    const id=guide.id;
+    if(!editorVisible(id))return;
     syncGuide();
-    const snapshot=clone(state.guide);
-    scheduleGuideDraftPublish(snapshot);
-    clearTimeout(guideAutoSaveTimer);
-    updateGuideSaveStatus('Saving…','saving');
-    guideAutoSaveTimer=setTimeout(()=>runGuideAutoSave(snapshot),500);
+    const before=SSGLiveModel.fields(state.guide), after=SSGLiveModel.fields(guide);
+    if(SSGLiveModel.equal(before,after))return;
+    const focus=document.activeElement;
+    const card=focus?.closest('[data-item-id],[data-section-id]');
+    const identity=card?.dataset.itemId||card?.dataset.sectionId;
+    const selector=focus?.id?'#'+CSS.escape(focus.id):focus?.classList[0]?'.'+CSS.escape(focus.classList[0]):null;
+    const selection=[focus?.selectionStart,focus?.selectionEnd,focus?.selectionDirection];
+    const scroll=[window.scrollX,window.scrollY];
+    state.guide={...guide,updatedAt:state.guide.updatedAt,createdAt:state.guide.createdAt};
+    renderEditor();
+    const target=identity?[...$('page-editor').querySelectorAll('[data-item-id],[data-section-id]')]
+      .find(node=>(node.dataset.itemId||node.dataset.sectionId)===identity):$('page-editor');
+    const replacement=selector&&target?.querySelector(selector);
+    replacement?.focus({preventScroll:true});
+    if(selection[0]!=null)replacement?.setSelectionRange?.(...selection);
+    window.scrollTo(...scroll);
+    syncGuide();
+    entry.before=clone(state.guide);
+    renderLiveStatus(entry);
   }
-  function runGuideAutoSave(snapshot){
-    if(!snapshot?.id||!String(snapshot.title||'').trim())return;
-    const hash=JSON.stringify(snapshot);
-    if(hash===guideAutoSaveSnapshotHash){
-      if(state.guide?.id===snapshot.id)updateGuideSaveStatus(savedGuideLabel(state.guide.updatedAt),'saved');
-      return;
-    }
-    if(guideAutoSaveBusy){queuedGuideSave=snapshot;return;}
-    guideAutoSaveBusy=true;
-    const finish=()=>{
-      guideAutoSaveBusy=false;
-      const queued=queuedGuideSave;
-      queuedGuideSave=null;
-      if(queued)runGuideAutoSave(queued);
-    };
-    google.script.run.withSuccessHandler(result=>{
-      const guide=result?.guide;
-      if(guide){
-        guideAutoSaveSnapshotHash=hash;
-        const index=state.guides.findIndex(entry=>entry.id===guide.id);
-        if(index>=0)state.guides[index]=guide;
-        else state.guides.unshift(guide);
-        if(state.guide?.id===guide.id){
-          // A response can arrive while the editor has newer unsaved values.
-          state.guide.updatedAt=guide.updatedAt;
-          state.guide.createdAt=guide.createdAt;
-          updateGuideSaveStatus(savedGuideLabel(guide.updatedAt),'saved');
+  async function activateLiveEditor(savedBaseline){
+    const guide=state.guide;
+    if(!guide?.id||!SSGFirebase.live){renderLiveStatus();return;}
+    syncGuide();
+    const initial=clone(savedBaseline||state.guide), uid=state.auth.token;
+    const client=await workspaceClientId();
+    if(!editorVisible(guide.id)||state.auth?.token!==uid)return;
+    let entry=liveEditors.get(guide.id);
+    if(!entry){
+      const baseline=initial;
+      liveStore ||= SSGLiveClient.storage();
+      entry={before:baseline,status:'Reconnecting'};
+      entry.connection=SSGLiveClient.connect({api:SSGFirebase.live,baseline,uid:state.auth.token,
+        client,store:liveStore,editor:true,
+        onState:(next,snapshot)=>{
+          if(snapshot)entry.current=next;
+          editorGuideUpdate(entry,next);
+        },
+        onStatus:status=>{
+          entry.status=status;
+          if(editorVisible(baseline.id))renderLiveStatus(entry);
+          else queueMicrotask(retireIdleEditors);
         }
-      }
-      finish();
-    }).withFailureHandler(error=>{
-      if(state.guide?.id===snapshot.id)updateGuideSaveStatus('Save failed','error');
-      handleError(error);
-      finish();
-    }).apiCall('saveGuide',[snapshot],state.auth?.token||'');
+      });
+      liveEditors.set(guide.id,entry);
+    }
+    if(entry.current||entry.connection.pending())editorGuideUpdate(entry,entry.connection.current());
+    syncGuide();
+    const current=clone(state.guide);
+    if(!entry.current&&!SSGLiveModel.equal(SSGLiveModel.fields(initial),SSGLiveModel.fields(current))){
+      entry.connection.edit(initial,current);
+    }
+    entry.before=current;
+    renderLiveStatus(entry);
   }
-
-function broadcastGuideToPresenter(){
-    if(!state.guide)return;
-    const guide=clone(state.guide);
-    const commandId=presenterCommandId();
-    // Same-origin windows receive updates even if opener references are unavailable.
-    sendPresenterChannel({type:'guide',guide,commandId});
-    [state.displayWindow].forEach(win=>{try{if(win&&!win.closed)win.postMessage({ssgPresenter:true,type:'guide',guide:clone(guide),commandId},'*');}catch(err){}});
+  function scheduleGuideAutoSave(){
+    const entry=liveEditors.get(state.guide?.id);
+    if(!entry||!editorVisible(state.guide.id))return;
+    syncGuide();
+    const after=clone(state.guide);
+    entry.connection.edit(entry.before,after);
+    entry.before=after;
+    clearTimeout(entry.checkpointTimer);
+    const id=after.id;
+    entry.checkpointTimer=setTimeout(()=>{
+      entry.checkpointTimer=null;
+      if(entry.status!=='Live')return;
+      entry.connection.save().then(saved=>rememberSavedGuide(id,saved)).catch(()=>{}).finally(retireIdleEditors);
+    },30000);
+  }
+  function rememberSavedGuide(id,saved){
+    const index=state.guides.findIndex(guide=>guide.id===id);
+    if(index>=0)state.guides[index]=saved;
+    else state.guides.unshift(saved);
+    if(editorVisible(id)){
+      state.guide.updatedAt=saved.updatedAt;
+      updateGuideSaveStatus('Saved','saved');
+    }
   }
 
   function setupLivePreviewListener(){
@@ -2563,7 +2647,7 @@ function broadcastGuideToPresenter(){
           if(target.matches('.item-trt-input')&&!e.ssgAutomatic)target.closest('.sequence-item').dataset.manualTrt=target.value?'1':'0';
           syncSequenceGuide();
           renderSequencePreview();
-          scheduleGuideAutoSave(); broadcastGuideToPresenter();
+          scheduleGuideAutoSave();
         }else{
           const card=target.closest('.item-card,.section-card');
           if(card && !e.ssgAutomatic){
@@ -2574,7 +2658,7 @@ function broadcastGuideToPresenter(){
           }
           if(target.matches('.item-trt-input')||e.type==='change'&&target.matches('.time-input,#gStart')) recalculateEditorTimes();
           else { syncGuide(); renderLivePreview(); }
-          scheduleGuideAutoSave(); broadcastGuideToPresenter();
+          scheduleGuideAutoSave();
         }
       }catch(err){console.error(err);}
     };
@@ -2631,7 +2715,6 @@ function broadcastGuideToPresenter(){
       renderSequenceItems();
       renderSequencePreview();
       scheduleGuideAutoSave();
-      broadcastGuideToPresenter();
     }else updateGuideStructure();
   });
   document.addEventListener('dragend',function(){if(ssgDraggedCard)ssgDraggedCard.classList.remove('ssg-dragging');ssgDraggedCard=null;document.querySelectorAll('.ssg-drop-target').forEach(el=>el.classList.remove('ssg-drop-target'));});
@@ -2662,7 +2745,6 @@ function broadcastGuideToPresenter(){
     SSGGuideOrder.renumber(state.guide);
     renderSections();
     scheduleGuideAutoSave();
-    broadcastGuideToPresenter();
   }
   function removeSection(id){
     const card=Array.from($('sectionsRoot').children).find(entry=>entry.dataset.sectionId===id);
@@ -2715,8 +2797,8 @@ function broadcastGuideToPresenter(){
     updateGuideStructure();
     programItemCard(item.dataset.itemId)?.querySelector('.item-title')?.focus();
   }
-  function moveSequenceItem(itemId,delta){ syncSequenceGuide(); const items=state.guide.sections?.[0]?.items||[]; const from=items.findIndex(i=>String(i.id)===String(itemId)); const to=from+Number(delta||0); if(from<0||to<0||to>=items.length)return; const [item]=items.splice(from,1); items.splice(to,0,item); renderSequenceItems(); renderSequencePreview(); scheduleGuideAutoSave(); broadcastGuideToPresenter(); }
-  function insertSequenceItemRelative(itemId,position){ syncSequenceGuide(); const items=state.guide.sections?.[0]?.items||[]; const at=items.findIndex(i=>String(i.id)===String(itemId)); if(at<0)return; const insertAt=at+(Number(position)>0?1:0); items.splice(insertAt,0,sequenceItem(insertAt)); renderSequenceItems(); renderSequencePreview(); scheduleGuideAutoSave(); broadcastGuideToPresenter(); }
+  function moveSequenceItem(itemId,delta){ syncSequenceGuide(); const items=state.guide.sections?.[0]?.items||[]; const from=items.findIndex(i=>String(i.id)===String(itemId)); const to=from+Number(delta||0); if(from<0||to<0||to>=items.length)return; const [item]=items.splice(from,1); items.splice(to,0,item); renderSequenceItems(); renderSequencePreview(); scheduleGuideAutoSave(); }
+  function insertSequenceItemRelative(itemId,position){ syncSequenceGuide(); const items=state.guide.sections?.[0]?.items||[]; const at=items.findIndex(i=>String(i.id)===String(itemId)); if(at<0)return; const insertAt=at+(Number(position)>0?1:0); items.splice(insertAt,0,sequenceItem(insertAt)); renderSequenceItems(); renderSequencePreview(); scheduleGuideAutoSave(); }
   function removeItem(id){programItemCard(id)?.remove();updateGuideStructure();}
 
   function saveGuideClient(){
@@ -2735,55 +2817,35 @@ function broadcastGuideToPresenter(){
     persistGuideNow('Saving guide...', '✓ Guide saved successfully.');
   }
 
-  function persistGuideNow(startMessage, successMessage){
-    showToast(startMessage||'Saving guide...');
-    updateGuideSaveStatus('Saving…','saving');
-    clearTimeout(guideAutoSaveTimer);
+  async function persistGuideNow(startMessage,successMessage){
     const model=state.guide;
-    const snapshot=clone(model);
-    const token=state.auth?.token || getStoredAuth()?.token || '';
-    if(!token){ handleAuthFailure('Please sign in first.'); return; }
-
-    let retried=false;
-    function send(){
-      google.script.run
-        .withSuccessHandler(result=>{
-          if(!result?.guide){
-            updateGuideSaveStatus('Save failed','error');
-            showToast('Guide save failed.');
-            return;
-          }
-          const saved=result.guide;
-          guideAutoSaveSnapshotHash=JSON.stringify(saved);
-          if(state.guide===model){
-            model.id=saved.id;
-            model.updatedAt=saved.updatedAt;
-            model.createdAt=saved.createdAt;
-            updateGuideSaveStatus(savedGuideLabel(saved.updatedAt),'saved');
-            if(JSON.stringify({...model,id:snapshot.id,updatedAt:snapshot.updatedAt,createdAt:snapshot.createdAt})!==JSON.stringify(snapshot))scheduleGuideAutoSave();
-          }
-          const savedSummary=saved;
-          const idx=state.guides.findIndex(g=>String(g.id)===String(savedSummary.id));
-          if(idx>=0)state.guides[idx]=savedSummary; else state.guides.unshift(savedSummary);
-          showToast(successMessage||'✓ Guide saved successfully.');
-          if(state.guide===model)broadcastGuideToPresenter();
-        })
-        .withFailureHandler(err=>{
-          const message=(err&&err.message)?err.message:String(err);
-          // A transient Apps Script/cache authorization miss must not immediately
-          // sign the user out. Retry the same save once with the still-valid token.
-          if(!retried && /^AUTH_REQUIRED:/.test(message)){
-            retried=true;
-            setTimeout(send,250);
-            return;
-          }
-          updateGuideSaveStatus('Save failed','error');
-          handleError(err);
-        })
-        .apiCall('saveGuide',[snapshot],token);
+    const entry=liveEditors.get(model.id);
+    updateGuideSaveStatus('Saving…','saving');
+    try{
+      let saved;
+      if(entry){
+        scheduleGuideAutoSave();
+        clearTimeout(entry.checkpointTimer);
+        saved=await entry.connection.save();
+      }else{
+        const snapshot=clone(model);
+        const result=await new Promise((resolve,reject)=>google.script.run
+          .withSuccessHandler(resolve).withFailureHandler(reject).apiCall('saveGuide',[snapshot],state.auth.token));
+        saved=result.guide;
+        if(state.guide===model){
+          model.id=saved.id;
+          model.updatedAt=saved.updatedAt;
+          activateLiveEditor(saved);
+        }
+      }
+      rememberSavedGuide(saved.id,saved);
+      showToast(successMessage||'Guide saved');
+    }catch(error){
+      updateGuideSaveStatus('Save failed','error');
+      showToast(error.message||'Unable to save');
     }
-    send();
   }
+
   function previewGuide(id){ safeRun('getGuide',[id],guide=>{state.previewGuide=guide;openPreviewModal(guide);}); }
   function previewCurrentGuide(){ syncGuide(); state.previewGuide=clone(state.guide); openPreviewModal(state.previewGuide); }
   function openPreviewModal(guide){
@@ -3596,10 +3658,16 @@ function broadcastGuideToPresenter(){
     setTimeout(()=>{try{window.focus();}catch(err){}},0);
   }
 
+  async function startSharedProgram(page){
+    const id=$(`${page}GuideSelect`)?.value;
+    if(!id||!canEditWorkspace()||!SSGFirebase.live)return;
+    try{await SSGFirebase.live.start(id);showToast('Program timing is active');}
+    catch(error){showToast(error.message||'Unable to start program');}
+  }
   function renderPromptPage(page='prompt'){
     const guide=state.guide || state.guides[0] || null;
     $('page-'+page).innerHTML=`
-      <div class="card"><div class="form-grid"><div class="field full"><label>Guide</label><select id="${page}GuideSelect">${state.guides.map(g=>`<option value="${escAttr(g.id)}" ${guide&&String(guide.id)===String(g.id)?'selected':''}>${esc(g.title)}${g.eventDate?' — '+esc(g.eventDate):''}</option>`).join('')}</select></div></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">${page==='host'?'<button class="btn primary" onclick="openHostView()">Open Host View</button>':'<button class="btn primary" onclick="openPromptWindows()">Open Program Prompter</button>'}<button class="btn" onclick="showPage('editor')">Go to Editor</button></div></div>
+      <div class="card"><div class="form-grid"><div class="field full"><label>Guide</label><select id="${page}GuideSelect">${state.guides.map(g=>`<option value="${escAttr(g.id)}" ${guide&&String(guide.id)===String(g.id)?'selected':''}>${esc(g.title)}${g.eventDate?' — '+esc(g.eventDate):''}</option>`).join('')}</select></div></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">${page==='host'?'<button class="btn primary" onclick="openHostView()">Open Host View</button>':'<button class="btn primary" onclick="openPromptWindows()">Open Program Prompter</button>'}<button class="btn" onclick="startSharedProgram('${page}')">Start Program</button><button class="btn" onclick="editGuide($('${page}GuideSelect').value)">Go to Editor</button></div></div>
       <div class="card"><div style="font-size:12px;color:#4f5b67;line-height:1.6"><b>Keyboard:</b> Program shortcuts: Space = play/pause auto-scroll, 1–5 = speed, [ = zoom out, ] = zoom in. Use the cue menu in the display footer to time the selected cue.</div></div>
 `;
   }
@@ -3682,30 +3750,38 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
   const displayState={guide:null,target:'display',scrolling:false,speed:3,zoom:100,raf:null,activeItemId:'',timer:null,followUid:'',followUnsubscribe:null,operatorPublishTimer:null,lastMirrorHtml:null,lastMirrorTimerHtml:null,lastMirrorTimerClass:null};
   let guideLiveUnsubscribe=null;
   function subscribeDisplayedGuide(guideId,mode){
+    guideLiveUnsubscribe?.();
     if(!guideId)return;
-    if(typeof guideLiveUnsubscribe==='function')guideLiveUnsubscribe();
-    let savedUnsubscribe=null,draftUnsubscribe=null,hasLiveDraft=false,cancelled=false;
     const applyGuide=(guide)=>{
-      if(cancelled||!guide||!guide.id)return;
+      if(!guide?.id)return;
       displayState.guide=guide;
-      const area=$('displayContent');
       renderDisplay({preserveScroll:true});
       if(mode==='display'){
         cueState.guide=guide;
         prepareTimers();
       }else updateHostZoomLabel();
     };
-    if(typeof SSGFirebase?.subscribeGuide==='function'){
-      savedUnsubscribe=SSGFirebase.subscribeGuide(guideId,function(guide){
-        if(!hasLiveDraft)applyGuide(guide);
-      },function(error){console.warn('Saved guide live sync:',error);});
+    let liveConnection;
+    let latest=displayState.guide;
+    const savedUnsubscribe=SSGFirebase.subscribeGuide(guideId,guide=>{
+      latest=guide;
+      if(!liveConnection)applyGuide(guide);
+    },error=>{
+      if(error.code==='GUIDE_NOT_FOUND'){
+        liveConnection?.close();
+        $('displayZoomContent').textContent='Program unavailable';
+      }
+    });
+    if(SSGFirebase.live){
+      liveConnection=SSGLiveClient.connect({api:SSGFirebase.live,baseline:latest,
+        onState:(guide,snapshot)=>applyGuide(snapshot?guide:latest),
+        onStatus:status=>{
+          if(status==='Sync failed'&&latest)applyGuide(latest);
+          if($('displaySyncStatus'))$('displaySyncStatus').textContent=status==='Live'?'':status;
+        }
+      });
     }
-    if(typeof SSGFirebase?.subscribeGuideDraft==='function'){
-      draftUnsubscribe=SSGFirebase.subscribeGuideDraft(guideId,function(guide){
-        if(guide&&guide.id){hasLiveDraft=true;applyGuide(guide);}
-      },function(error){console.warn('Live editor draft sync:',error);});
-    }
-    guideLiveUnsubscribe=()=>{cancelled=true;if(typeof savedUnsubscribe==='function')savedUnsubscribe();if(typeof draftUnsubscribe==='function')draftUnsubscribe();};
+    guideLiveUnsubscribe=()=>{savedUnsubscribe?.();liveConnection?.close();};
   }
   window.addEventListener('beforeunload',()=>{if(typeof guideLiveUnsubscribe==='function')guideLiveUnsubscribe();if(typeof displayState.followUnsubscribe==='function')displayState.followUnsubscribe();stopFollowScrollSmoothing();if(typeof displayState.followListUnsubscribe==='function')displayState.followListUnsubscribe();if(displayState.operatorPublishTimer)clearInterval(displayState.operatorPublishTimer);if(APP_CONFIG.mode==='display'&&!new URLSearchParams(location.search).get('viewOnly')){try{google.script.run.withFailureHandler(()=>{}).apiCall('markOperatorOffline',[],getStoredAuth()?.token||'');}catch(e){}}});
   function currentOperatorDisplayState(){const area=$('displayContent');const max=area?Math.max(1,area.scrollHeight-area.clientHeight):1;return {activeItemId:displayState.activeItemId||'',scrollTop:area?area.scrollTop:0,scrollRatio:area?Math.max(0,Math.min(1,area.scrollTop/max)):0,zoom:displayState.zoom||100,scrolling:!!displayState.scrolling,speed:displayState.speed||3,timer:displayState.timer||null,target:displayState.target||'display',sentAt:Date.now()};}
@@ -3840,7 +3916,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     window.addEventListener('message',e=>{
       const d=e.data||{};
       if(d.ssgPresenter!==true)return;
-      if(d.type==='guide'&&d.guide?.id===APP_CONFIG.guideId&&!followUid&&!followGuide){
+      if(!SSGFirebase.live&&d.type==='guide'&&d.guide?.id===APP_CONFIG.guideId&&!followUid&&!followGuide){
         displayState.guide=d.guide;
         renderDisplay({preserveScroll:true});
         cueState.guide=d.guide;
@@ -3858,13 +3934,13 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
         if(guide&&guide.id){displayState.guide=guide;renderDisplay();if(!followUid){cueState.guide=guide;prepareTimers();}subscribeDisplayedGuide(APP_CONFIG.guideId,'display');}
       }).withFailureHandler(function(err){console.warn('Display guide load failed:',err);}).apiCall('getGuide',[APP_CONFIG.guideId],token);
     }
-    if(!viewOnly)setTimeout(()=>{const area=$('displayContent');if(area){let mirrorScrollTimer=null;let livePublishTimer=null;let lastLivePublish=0;area.addEventListener('scroll',()=>{if(mirrorScrollTimer!==null)return;mirrorScrollTimer=setTimeout(()=>{mirrorScrollTimer=null;sendDisplayMirrorState();},80);if(livePublishTimer!==null)return;const delay=Math.max(0,120-(Date.now()-lastLivePublish));livePublishTimer=setTimeout(()=>{livePublishTimer=null;lastLivePublish=Date.now();publishOperatorDisplayState();},delay);},{passive:true});sendDisplayMirrorState();}},250);
+    if(!viewOnly)setTimeout(()=>{const area=$('displayContent');if(area){let mirrorScrollTimer=null;let livePublishTimer=null;let lastLivePublish=0;area.addEventListener('scroll',()=>{if(mirrorScrollTimer!==null)return;mirrorScrollTimer=setTimeout(()=>{mirrorScrollTimer=null;sendDisplayMirrorState();},80);if(livePublishTimer!==null)return;const delay=Math.max(0,3000-(Date.now()-lastLivePublish));livePublishTimer=setTimeout(()=>{livePublishTimer=null;lastLivePublish=Date.now();publishOperatorDisplayState();},delay);},{passive:true});sendDisplayMirrorState();}},250);
     if(viewOnly&&(followUid||followGuide)){
       if(followUid)initFollowOperator(followUid);
       else initFollowLatestOperator(APP_CONFIG.guideId);
       setInterval(()=>{if(displayState.timer)renderDisplayTimer();},250);
     }
-    if(!viewOnly){publishOperatorDisplayState();displayState.operatorPublishTimer=setInterval(publishOperatorDisplayState,2000);}
+    if(!viewOnly){publishOperatorDisplayState();displayState.operatorPublishTimer=setInterval(publishOperatorDisplayState,12000);}
     if(!viewOnly)window.addEventListener('keydown',e=>{
       if(e.repeat||e.target.closest?.('button,select,input'))return;
       const key=(e.code==='Numpad0'||e.key==='0')?'0':(e.code==='Space'||e.key===' ')?' ':e.key;
@@ -3885,13 +3961,15 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
   function renderDisplay(options={}){
     const g=displayState.guide; if(!g)return;
     const displayArea=$('displayContent');
-    const previousScroll=displayArea?displayArea.scrollTop:0;
+    const script=$('displayZoomContent');
+    const template=document.createElement('template');
     if(String(g.type||'PROGRAM_FLOW').toUpperCase()==='PROGRAM_SEQUENCE'){
       const items=sequenceItems(g);
-      $('displayZoomContent').innerHTML=`<div class="display-title sequence-display-header" style="color:#0878c8">${esc(g.title||'')}</div><div class="display-title sequence-display-header" style="font-size:clamp(15px,1.5vw,24px);margin-top:-6px">${esc(g.eventDate||'')}</div><div class="display-title sequence-display-header" style="font-size:clamp(15px,1.5vw,24px);margin-top:-6px">${esc(g.venue||'')}</div><div class="sequence-prompt-display">${items.map((it,ii)=>{const body=formatSequenceInputHtml([it.participants||'',it.notes||''].filter(Boolean).join(it.participants&&it.notes?'\n':''),false,g).replaceAll('sequence-format-oncam','sequence-display-oncam').replaceAll('sequence-format-oncam-label','sequence-display-oncam-label').replaceAll('sequence-format-oncam-name','sequence-display-oncam-name').replaceAll('sequence-format-oncam-cont','sequence-display-oncam-cont').replaceAll('sequence-format-line','sequence-display-detail');return `<div class="display-item sequence-display-item" data-item-id="${escAttr(it.id)}"><div class="sequence-display-take">[TAKE ${esc(it.number||String(ii))}]${it.startTime?' '+esc(it.startTime):''}</div>${it.title?`<div class="sequence-display-spec">** ${esc(it.title)}</div>`:''}${body}</div>`;}).join('')}${items.length?'<div class="sequence-display-end">** END OF PROGRAM</div>':''}${g.title?`<div class="sequence-display-endnote">** END OF ${esc(g.title)}${g.eventDate?`<br>HERE (${esc(g.eventDate)})`:''} **</div>`:''}</div>`;
+      template.innerHTML=`<div class="display-title sequence-display-header" style="color:#0878c8">${esc(g.title||'')}</div><div class="display-title sequence-display-header" style="font-size:clamp(15px,1.5vw,24px);margin-top:-6px">${esc(g.eventDate||'')}</div><div class="display-title sequence-display-header" style="font-size:clamp(15px,1.5vw,24px);margin-top:-6px">${esc(g.venue||'')}</div><div class="sequence-prompt-display">${items.map((it,ii)=>{const body=formatSequenceInputHtml([it.participants||'',it.notes||''].filter(Boolean).join(it.participants&&it.notes?'\n':''),false,g).replaceAll('sequence-format-oncam','sequence-display-oncam').replaceAll('sequence-format-oncam-label','sequence-display-oncam-label').replaceAll('sequence-format-oncam-name','sequence-display-oncam-name').replaceAll('sequence-format-oncam-cont','sequence-display-oncam-cont').replaceAll('sequence-format-line','sequence-display-detail');return `<div class="display-item sequence-display-item" data-item-id="${escAttr(it.id)}"><div class="sequence-display-take">[TAKE ${esc(it.number||String(ii))}]${it.startTime?' '+esc(it.startTime):''}</div>${it.title?`<div class="sequence-display-spec">** ${esc(it.title)}</div>`:''}${body}</div>`;}).join('')}${items.length?'<div class="sequence-display-end">** END OF PROGRAM</div>':''}${g.title?`<div class="sequence-display-endnote">** END OF ${esc(g.title)}${g.eventDate?`<br>HERE (${esc(g.eventDate)})`:''} **</div>`:''}</div>`;
     }else{
-      $('displayZoomContent').innerHTML=`<div class="display-title">${esc(g.title)}</div>${guideSectionsForDisplay(g).map((s,si)=>`<section class="display-section">${s.itemOnly?'':`<div class="display-section-title" style="background:${SSGFlowWord.color(s.color,s.sectionIndex)};color:#${SSGFlowWord.ink(SSGFlowWord.color(s.color,s.sectionIndex))}">${esc(SSGGuideOrder.sectionTitle(s))}</div>`}${s.startTime||s.endTime?`<div class="display-section-time">${esc(s.startTime||'—')} – ${esc(s.endTime||'—')}</div>`:''}${(s.items||[]).map((it,ii)=>`<div class="display-item" data-item-id="${escAttr(it.id)}"><div class="display-item-title" style="${/^#[0-9a-f]{6}$/i.test(it.color||'')?'background:'+it.color+';color:#'+SSGFlowWord.ink(it.color):''}">${esc(SSGGuideOrder.itemTitle(it,ii))}</div><div class="display-item-time">TIME: ${esc(it.startTime||'—')} – ${esc(it.endTime||'—')}</div><div class="display-item-trt">TRT: ${esc(trtDisplay(it)||'—')}</div>${it.notes?`<div class="display-item-note">NOTE: ${esc(it.notes)}</div>`:''}</div>`).join('')}</section>`).join('')}`;
+      template.innerHTML=`<div class="display-title">${esc(g.title)}</div>${guideSectionsForDisplay(g).map((s,si)=>`<section class="display-section" data-section-id="${escAttr(s.id)}">${s.itemOnly?'':`<div class="display-section-title" style="background:${SSGFlowWord.color(s.color,s.sectionIndex)};color:#${SSGFlowWord.ink(SSGFlowWord.color(s.color,s.sectionIndex))}">${esc(SSGGuideOrder.sectionTitle(s))}</div>`}${s.startTime||s.endTime?`<div class="display-section-time">${esc(s.startTime||'—')} – ${esc(s.endTime||'—')}</div>`:''}${(s.items||[]).map((it,ii)=>`<div class="display-item" data-item-id="${escAttr(it.id)}"><div class="display-item-title" style="${/^#[0-9a-f]{6}$/i.test(it.color||'')?'background:'+it.color+';color:#'+SSGFlowWord.ink(it.color):''}">${esc(SSGGuideOrder.itemTitle(it,ii))}</div><div class="display-item-time">TIME: ${esc(it.startTime||'—')} – ${esc(it.endTime||'—')}</div><div class="display-item-trt">TRT: ${esc(trtDisplay(it)||'—')}</div>${it.notes?`<div class="display-item-note">NOTE: ${esc(it.notes)}</div>`:''}</div>`).join('')}</section>`).join('')}`;
     }
+    SSGLiveDom.update(script,template.content,options.preserveScroll?displayArea:null);
     applyDisplayZoom();
     // The prompt markup changed. Mark the mirror HTML dirty so it is serialized
     // once for the next mirror update, not repeatedly during every scroll event.
@@ -3903,7 +3981,11 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
       if(displayState.activeItemId){
         document.querySelectorAll('#displayZoomContent .display-item').forEach(el=>el.classList.toggle('active',el.dataset.itemId===displayState.activeItemId));
       }
-      if(displayArea)displayArea.scrollTop=previousScroll;
+      if(displayState.activeItemId&&!script.querySelector('.active')){
+        const visible=[...script.querySelectorAll('.display-item')].find(node=>node.getBoundingClientRect().bottom>displayArea.getBoundingClientRect().top);
+        displayState.activeItemId=visible?.dataset.itemId||'';
+        visible?.classList.add('active');
+      }
     }else if(displayState.activeItemId){
       setActiveDisplayItem(displayState.activeItemId);
     }
@@ -4026,7 +4108,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     return `<footer class="production-footer"><span>CLOCK <strong id="productionClock">—</strong></span><span>DATE <strong id="productionDate">—</strong></span><span>TRT <strong id="productionTrt" title="Elapsed time from the shared program start">—</strong></span>
       ${withCue?`<label>Cue <select id="productionCue" aria-label="Active cue"></select></label><button type="button" onclick="startTimer($('productionCue').value)">Start cue</button><button type="button" onclick="pauseTimer($('productionCue').value)">Pause</button><button type="button" onclick="endTimer($('productionCue').value)">Done</button>`:''}
       <span id="displayTimer" class="production-cue-timer"><span id="displayTimerSmall"></span> <span id="displayTimerName"></span> <strong id="displayTimerClock"></strong> <span id="displayOvertime"></span></span>
-      <span id="operatorDisplayStatus" role="status"></span><span id="fullscreenStatus" role="status"></span><button type="button" onclick="toggleProductionFullscreen()">Fullscreen</button></footer>`;
+      <span id="operatorDisplayStatus" role="status"></span><span id="displaySyncStatus" role="status"></span><span id="fullscreenStatus" role="status"></span><button type="button" onclick="toggleProductionFullscreen()">Fullscreen</button></footer>`;
   }
 
   async function toggleProductionFullscreen(){
@@ -4038,16 +4120,21 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
 
   let refreshProductionClock;
   function startProductionFooter(){
-    const clock=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Manila',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
-    const date=new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',dateStyle:'medium'});
+    let clockAnchor=null;
+    const synchronize=()=>SSGFirebase.live?.clock?.().then(offset=>{
+      clockAnchor={wall:Date.now()+offset,monotonic:performance.now()};
+      tick();
+    }).catch(()=>{});
     const tick=()=>{
-      const now=Date.now();
-      $('productionClock').textContent=clock.format(now);
-      $('productionDate').textContent=date.format(now);
-      const started=displayState.guide?.programStartedAt;
-      $('productionTrt').textContent=typeof started==='number'&&started>0&&started<=now?formatClock(now-started):'—';
+      const now=SSGLiveClock.serverNow(clockAnchor,Date.now(),performance.now());
+      const time=SSGLiveClock.read(now,displayState.guide?.programStartedAt);
+      $('productionClock').textContent=time.clock;
+      $('productionDate').textContent=time.date;
+      $('productionTrt').textContent=time.elapsed===null?'—':formatClock(time.elapsed);
     };
     refreshProductionClock=tick;
+    window.addEventListener('online',synchronize);
+    synchronize();
     tick();
     setInterval(tick,1000);
   }

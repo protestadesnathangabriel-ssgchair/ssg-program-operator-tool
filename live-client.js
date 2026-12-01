@@ -1,0 +1,245 @@
+/* Program-scoped queue and acknowledged remote state. The first edit starts the batch deadline. */
+((root) => {
+  function storage() {
+    const opened=new Promise((resolve,reject)=>{
+      const request=indexedDB.open('ssg-live-pending-v1',1);
+      request.onupgradeneeded=()=>request.result.createObjectStore('queues');
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    async function access(mode,action) {
+      const db=await opened;
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction('queues',mode), req=action(tx.objectStore('queues'));
+        tx.oncomplete=()=>resolve(req.result);
+        tx.onabort=()=>reject(tx.error);
+      });
+    }
+    return {read:key=>access('readonly',store=>store.get(key)),
+      write:(key,value)=>access('readwrite',store=>store.put(value,key))};
+  }
+
+  const fatal = error => ['permission-denied','unauthenticated','not-found','failed-precondition','invalid-argument','resource-exhausted']
+    .includes(String(error?.code||'').split('/').pop());
+
+  function connect({api, baseline, uid, client, store, onState, onStatus, editor=false}) {
+    const model=SSGLiveModel;
+    const id=baseline.id, key=JSON.stringify([uid,id,client]);
+    let remote=null, projection=null, queue=[], recoveries=[], sequence=0;
+    let closed=false, busy=false, sealed='', awaiting='', ready=false, confirmed=false, blocked=false;
+    let timer=null, retry=null, ackTimer=null, retryDelay=300, unsubscribe, durability=Promise.resolve(), storageFailed=false;
+    let early=baseline;
+    const online=()=>globalThis.navigator?.onLine!==false;
+    function status() {
+      onStatus(blocked?'Sync failed':recoveries.length?'Conflict':storageFailed?'Local storage unavailable':
+        !online()?'Offline':!confirmed?'Reconnecting':queue.length||busy?'Syncing':'Live');
+    }
+    function persist() {
+      if(!editor) return;
+      const cached=remote?{...remote,startedAt:remote.startedAt?.toMillis?.()??remote.startedAt,updatedAt:null}:null;
+      const value=structuredClone({queue,recoveries,sequence,cached,early:early===baseline?null:early});
+      durability=durability.then(()=>store.write(key,value)).catch(()=>{storageFailed=true;status();});
+    }
+    function projected() {
+      let state=remote;
+      if (!state) return null;
+      for (const batch of queue) {
+        const optimistic=model.apply(state,batch,uid,true);
+        if(optimistic.state) state=optimistic.state;
+      }
+      return state;
+    }
+    function emit() {
+      projection=projected();
+      if(projection&&!closed) onState(model.guide(projection),projection);
+      status();
+    }
+    function accept(state) {
+      if(!state) return;
+      if(remote && state.generation===remote.generation && state.revision<remote.revision) return;
+      if(remote && state.generation!==remote.generation && queue.length) {
+        recoveries.push(...queue);
+        queue=[];
+        persist();
+      }
+      remote=state;
+      const remaining=queue.filter(batch=>batch.generation!==state.generation ||
+        (state.receipts[batch.client]||0)<batch.sequence);
+      if(remaining.length!==queue.length){queue=remaining;persist();}
+      if(awaiting&&!queue.some(batch=>batch.id===awaiting)){
+        awaiting='';
+        clearTimeout(ackTimer);
+      }
+    }
+    function retryLater(action) {
+      clearTimeout(retry);
+      retry=setTimeout(()=>{retry=null;action();},retryDelay+Math.floor(Math.random()*150));
+      retryDelay=Math.min(15000,retryDelay*2);
+    }
+    function schedule() {
+      if(closed || blocked || busy || awaiting || timer || retry || !confirmed || !online() || !queue.length) return;
+      timer=setTimeout(()=>{timer=null;flush();},180);
+    }
+    async function flush() {
+      if(closed || blocked || busy || awaiting || !confirmed || !online() || !queue.length) return;
+      const batch=queue[0];
+      sealed=batch.id;
+      awaiting=batch.id;
+      busy=true;
+      status();
+      let failed=false;
+      try {
+        await durability;
+        const result=await api.commit(id,batch,uid);
+        if(result.conflict){
+          // Preserve every dependent edit. A later operation may have been based on this batch.
+          recoveries.push(...queue);
+          queue=[];
+          awaiting='';
+          persist();
+        }else {
+          if(result.state)accept(result.state);
+          if(awaiting)ackTimer=setTimeout(()=>{awaiting='';schedule();},3000);
+          retryDelay=300;
+        }
+      } catch(error) {
+        failed=true;
+        awaiting='';
+        if(fatal(error)){blocked=true;unsubscribe?.();console.warn('Live write rejected:',error.code);}
+        else retryLater(flush);
+      } finally {
+        busy=false;
+        emit();
+        if(!failed) schedule();
+      }
+    }
+    async function subscribe() {
+      if(closed||blocked) return;
+      unsubscribe?.();
+      try {
+        unsubscribe=api.subscribe(id,(state,server)=>{
+          if(closed||blocked) return;
+          if(!server){
+            confirmed=false;
+            status();
+            return;
+          }
+          if(state) {
+            accept(state);
+            confirmed=true;
+            projection=projected();
+            if(editor && ready && early!==baseline){
+              const local=early;
+              early=baseline;
+              edit(baseline,local);
+            }
+            emit();
+            schedule();
+          } else {
+            confirmed=false;
+            if(editor && online()) api.seed(id,uid).catch(error=>{
+              if(fatal(error)){blocked=true;status();}
+              else retryLater(subscribe);
+            });
+            else onState(baseline,null);
+          }
+        },error=>{
+          confirmed=false;
+          unsubscribe?.();
+          unsubscribe=null;
+          if(fatal(error))blocked=true;
+          else retryLater(subscribe);
+          status();
+        });
+      }catch(error){
+        if(fatal(error)) blocked=true;
+        else retryLater(subscribe);
+        status();
+      }
+    }
+    function reconnect() {
+      confirmed=false;
+      clearTimeout(retry);
+      clearTimeout(ackTimer);
+      awaiting='';
+      retry=null;
+      if(online()&&!closed&&!blocked&&!unsubscribe) subscribe();
+      status();
+    }
+    function edit(before,after) {
+      if(closed||!editor||!ready||!projection) {
+        early=after;
+        if(ready&&!closed&&editor)persist();
+        return;
+      }
+      const delta=model.changes(before,after,projection);
+      if(!Object.keys(delta).length) return;
+      const tail=queue.at(-1);
+      if(tail && tail.id!==sealed && tail.generation===projection.generation){
+        const changes={...tail.changes};
+        for(const [field,change] of Object.entries(delta)) changes[field]={
+          ...change,expected:tail.changes[field]?.expected??change.expected
+        };
+        queue[queue.length-1]={...tail,changes};
+      }else {
+        queue.push({id:crypto.randomUUID(),client,sequence:++sequence,generation:projection.generation,changes:delta});
+      }
+      persist();
+      projection=projected();
+      status();
+      schedule();
+    }
+    const restored=editor?store.read(key).then(value=>{
+      if(!value) return;
+      ({queue,recoveries,sequence}=value);
+      remote=value.cached||null;
+      if(early===baseline&&value.early)early=value.early;
+      // A reloaded first batch may already have reached the backend.
+      sealed=queue[0]?.id||'';
+    }).catch(()=>{storageFailed=true;}):Promise.resolve();
+    restored.then(()=>{ready=true;if(!closed){emit();if(online())subscribe();}});
+    globalThis.addEventListener?.('online',reconnect);
+    globalThis.addEventListener?.('offline',reconnect);
+
+    return {
+      edit,
+      pending:()=>queue.length,
+      current:()=>projection?model.guide(projection):early,
+      recovery:()=>structuredClone({program:early!==baseline?early:projection?model.guide(projection):baseline,queue,recoveries}),
+      async save(){
+        await restored;
+        if(!confirmed||blocked||!online()) throw Error('Reconnect before saving');
+        clearTimeout(timer);
+        timer=null;
+        const deadline=Date.now()+12000;
+        while(queue.length||busy){
+          if(Date.now()>deadline)throw Error('Still waiting for the live acknowledgment');
+          if(blocked||!online()||!confirmed) throw Error('Live changes are still pending');
+          if(busy||awaiting) await new Promise(resolve=>setTimeout(resolve,40));
+          else {
+            await flush();
+            if(retry && queue.length) throw Error('Live changes are still pending');
+          }
+        }
+        if(recoveries.length) throw Error('Download conflicting edits before checkpointing');
+        return api.checkpoint(id,uid);
+      },
+      dismissConflict(){
+        recoveries=[];
+        persist();
+        emit();
+      },
+      close(){
+        closed=true;
+        unsubscribe?.();
+        clearTimeout(timer);
+        clearTimeout(retry);
+        clearTimeout(ackTimer);
+        globalThis.removeEventListener?.('online',reconnect);
+        globalThis.removeEventListener?.('offline',reconnect);
+      }
+    };
+  }
+
+  root.SSGLiveClient={connect,storage};
+})(globalThis);

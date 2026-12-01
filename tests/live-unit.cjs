@@ -1,0 +1,129 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+require('../live-model.js');
+require('../live-client.js');
+require('../live-clock.js');
+const model=SSGLiveModel;
+const sample={id:'sample',title:'Original',type:'PROGRAM_SEQUENCE',sections:[{id:'s',items:[{id:'a',title:'A',notes:'OLD'},{id:'b',title:'B'}]}]};
+const next=(guide,change)=>{const copy=structuredClone(guide);change(copy);return copy;};
+const operation=(base,after,state,client='client',sequence=1)=>({id:crypto.randomUUID(),client,sequence,
+  generation:state.generation,changes:model.changes(base,after,state)});
+
+test('independent fields merge, duplicate retries are idempotent, stale revisions conflict',()=>{
+  const initial=model.seed(sample);
+  const notes=operation(sample,next(sample,g=>g.sections[0].items[0].notes='FIRST'),initial,'one');
+  const title=operation(sample,next(sample,g=>g.sections[0].items[0].title='SECOND'),initial,'two');
+  const stale=operation(sample,next(sample,g=>g.sections[0].items[0].notes='THIRD'),initial,'three');
+  assert.equal(Object.keys(notes.changes).length,1);
+  const accepted=model.apply(initial,notes,'officer-a').state;
+  const joined=model.apply(accepted,title,'officer-b').state;
+  assert.equal(model.apply(joined,notes,'officer-a').duplicate,true);
+  assert.equal(joined.revision,2);
+  assert.deepEqual(model.guide(joined).sections[0].items[0],{id:'a',title:'SECOND',notes:'FIRST'});
+  assert(model.apply(joined,stale,'officer-c').conflict);
+  assert.equal(model.apply({...joined,generation:'new'},stale,'officer-c').conflict,'generation');
+});
+
+test('atomic layout moves retain identity and deletion conflicts with stale edits',()=>{
+  const initial=model.seed(sample);
+  const moved=next(sample,g=>{g.standaloneItems=[g.sections[0].items.shift()];g.entryOrder=['item:a','section:s'];});
+  const move=operation(sample,moved,initial,'move');
+  const updated=model.apply(initial,move,'officer').state;
+  assert.equal(model.guide(updated).standaloneItems[0].id,'a');
+  const deleted=next(moved,g=>{g.standaloneItems=[];g.entryOrder=['section:s'];});
+  const deletion=operation(moved,deleted,updated,'delete');
+  const stale=operation(moved,next(moved,g=>g.standaloneItems[0].link='https://example.invalid'),updated,'edit');
+  const result=model.apply(updated,deletion,'officer').state;
+  assert.equal(model.apply(result,stale,'officer').state,undefined);
+  assert.deepEqual(model.guide(result).entryOrder,['section:s']);
+});
+
+test('coalescing publishes during input, retries the same ID and keeps the latest edit',async()=>{
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  let state=model.seed(sample), callback, busy=true;
+  const attempts=[], snapshots=[];
+  const api={
+    subscribe(_id,receive){callback=receive;queueMicrotask(()=>receive(state,true));return()=>{};},
+    async commit(_id,batch,uid){
+      attempts.push(batch.id);
+      if(busy){busy=false;throw Object.assign(Error('temporary'),{code:'unavailable'});}
+      const result=model.apply(state,batch,uid);
+      state=result.state;
+      callback(state,true);
+      return result;
+    },
+    async checkpoint(){return model.guide(state);}
+  };
+  const data=new Map(), store={read:async key=>data.get(key),write:async(key,value)=>data.set(key,value)};
+  const client=SSGLiveClient.connect({api,baseline:sample,uid:'officer',client:'test',
+    store,editor:true,onState:guide=>snapshots.push(guide),onStatus:()=>{}});
+  try{
+    await sleep(20);
+    let previous=sample;
+    for(let i=0;i<15;i++){
+      const edited=next(previous,g=>g.sections[0].items[0].notes='TEXT '+i);
+      client.edit(previous,edited);
+      previous=edited;
+      await sleep(60);
+    }
+    assert(attempts.length>=2);
+    assert.equal(attempts[0],attempts[1]);
+    const saved=await client.save();
+    assert.equal(saved.sections[0].items[0].notes,'TEXT 14');
+    assert.equal(client.pending(),0);
+    assert(snapshots.length>1);
+  }finally{client.close();}
+});
+
+test('Manila midnight, inactive timing and simulated device clock adjustment',()=>{
+  const midnight=Date.parse('2026-04-30T16:00:00.000Z');
+  const start=midnight-5000;
+  const previous=SSGLiveClock.read(midnight-1000,start), next=SSGLiveClock.read(midnight,start);
+  assert.match(previous.date,/Apr 30/);
+  assert.match(next.date,/May 1/);
+  assert.match(previous.clock,/11:59:59 PM/);
+  assert.match(next.clock,/12:00:00 AM/);
+  assert.equal(next.elapsed,5000);
+  assert.equal(SSGLiveClock.read(midnight,null).elapsed,null);
+  const offset=SSGLiveClock.estimateOffset(midnight,midnight+180000-50,100);
+  assert.equal(offset,-180000);
+  assert.equal(SSGLiveClock.serverNow({wall:midnight,monotonic:10},midnight+540000,1010),midnight+1000);
+});
+
+test('a stale snapshot cannot clear a newer unacknowledged batch',async()=>{
+  let state=model.seed(sample), receive;
+  const sent=[];
+  const store={read:async()=>null,write:async()=>{}};
+  const engine=SSGLiveClient.connect({
+    api:{
+      subscribe(_id,next){receive=next;queueMicrotask(()=>next(state,true));return()=>{};},
+      async commit(_id,batch){sent.push(batch);return {committed:true};}
+    },
+    baseline:sample,uid:'officer',client:'test',store,editor:true,onState:()=>{},onStatus:()=>{}
+  });
+  const until=async condition=>{
+    for(let i=0;i<80;i++){
+      if(condition())return;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.fail('Expected synchronization event');
+  };
+  try{
+    await until(()=>Boolean(receive));
+    const first=next(sample,g=>g.title='First');
+    engine.edit(sample,first);
+    await until(()=>sent.length===1);
+    const second=next(first,g=>g.title='Second');
+    engine.edit(first,second);
+    const initial=state;
+    state=model.apply(state,sent[0],'officer').state;
+    receive(state,true);
+    receive(initial,true);
+    assert.equal(engine.pending(),1);
+    assert.equal(engine.current().title,'Second');
+    await until(()=>sent.length===2);
+    state=model.apply(state,sent[1],'officer').state;
+    receive(state,true);
+    assert.equal(engine.pending(),0);
+  }finally{engine.close();}
+});

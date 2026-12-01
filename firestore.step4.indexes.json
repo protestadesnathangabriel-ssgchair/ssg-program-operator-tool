@@ -1,0 +1,8 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    { "collectionGroup": "state", "fieldPath": "fields", "indexes": [] },
+    { "collectionGroup": "state", "fieldPath": "layout", "indexes": [] },
+    { "collectionGroup": "state", "fieldPath": "receipts", "indexes": [] }
+  ]
+}

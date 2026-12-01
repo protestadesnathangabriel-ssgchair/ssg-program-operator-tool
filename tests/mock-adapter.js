@@ -41,7 +41,37 @@
       default: throw new Error('Unmocked method: ' + method);
     }
   }
+  const liveKey=id=>'ssg-test-live:'+id;
+  const liveRead=id=>JSON.parse(localStorage.getItem(liveKey(id))||'null');
+  function publish(id,state){
+    localStorage.setItem(liveKey(id),JSON.stringify(state));
+    queueMicrotask(()=>window.dispatchEvent(new CustomEvent('ssg-mock-live',{detail:id})));
+  }
+  const live={
+    async seed(id){
+      if(!liveRead(id))publish(id,SSGLiveModel.seed(guides()[id]));
+    },
+    subscribe(id,next){
+      const dispatch=()=>next(liveRead(id),true);
+      const changed=event=>{if(event.key===liveKey(id)||event.detail===id)dispatch();};
+      addEventListener('storage',changed);
+      addEventListener('ssg-mock-live',changed);
+      queueMicrotask(dispatch);
+      return ()=>{removeEventListener('storage',changed);removeEventListener('ssg-mock-live',changed);};
+    },
+    async commit(id,batch,actor){
+      const result=SSGLiveModel.apply(liveRead(id),batch,actor);
+      if(!result.conflict&&!result.duplicate){
+        publish(id,result.state);
+        localStorage.setItem('ssg-test-draft:'+id,JSON.stringify(SSGLiveModel.guide(result.state)));
+      }
+      return result;
+    },
+    async checkpoint(id){return call('saveGuide',[SSGLiveModel.guide(liveRead(id))]).guide;},
+    async clock(){return 0;}
+  };
   window.SSGFirebase = {
+    live,
     onReady: callback => queueMicrotask(() => callback(role ? {uid, email:'test@example.invalid', displayName:'Production Test'} : null)),
     validateCurrentUser: async () => ({success:true, role}),
     signOut: async () => {},

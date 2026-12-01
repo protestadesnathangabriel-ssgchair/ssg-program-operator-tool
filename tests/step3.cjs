@@ -57,7 +57,7 @@ const fixtures = {
         if(!sdk && url.pathname.endsWith('/firebase-adapter.js')) return route.fulfill({path:join(__dirname,'mock-adapter.js'),contentType:'application/javascript'});
         return route.continue();
       }
-      if(url.hostname === 'www.gstatic.com' && url.pathname.startsWith('/firebasejs/10.14.1/')) {
+      if(url.hostname === 'www.gstatic.com' && url.pathname.startsWith('/firebasejs/11.10.0/')) {
         const body = sdk ? execFileSync('curl',['-fsS','--max-time','15',url.href]) : '';
         if(sdk) external.add(url.pathname);
         return route.fulfill({contentType:'application/javascript',body});

@@ -1,0 +1,176 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isOfficer() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['officer', 'admin'];
+    }
+    function isAdmin() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Users can read their own role. Admins can grant only the officer role to another account.
+    // The first admin account must still be provisioned manually by the project owner.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.role == 'officer'
+        && request.resource.data.approvedBy == request.auth.uid
+        && request.resource.data.keys().hasOnly(['role','name','email','teamRole','approvedAt','approvedBy']);
+      allow delete: if false;
+    }
+
+    // Saved program guides and program sequences are publicly readable.
+    // Only approved officers/admins may change or delete them.
+    match /guides/{guideId} {
+      allow read: if true;
+      allow create, delete: if isOfficer();
+      allow update: if isOfficer() && (
+        !exists(/databases/$(database)/documents/livePrograms/$(guideId)/state/head) ||
+        request.resource.data._liveCheckpoint == {
+          'generation': get(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.generation,
+          'revision': get(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.revision,
+          'savedAt': request.time,
+          'actor': request.auth.uid
+        }
+      );
+    }
+
+    // Reference libraries remain officer-only.
+    match /songLibrary/{songId} {
+      allow read, create, update, delete: if isOfficer();
+    }
+    match /lyricsLibrary/{lyricId} {
+      allow read, create, update, delete: if isOfficer();
+    }
+    match /mediaLibrary/{mediaId} {
+      allow read, create, update, delete: if isOfficer();
+    }
+    match /lineups/{lineupId} {
+      allow read, create, update, delete: if isOfficer();
+    }
+
+    // Live editor drafts are separate from permanent saved guides. Signed-in users
+    // may follow the current draft; only approved officers may publish it.
+    match /guideLiveDrafts/{guideId} {
+      allow read: if signedIn();
+      allow create, update: if isOfficer()
+        && request.resource.data.guideId == guideId
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.state is map;
+      allow delete: if isAdmin();
+    }
+
+    // Online operator presence and current display state. Signed-in viewers may read;
+    // each approved operator can only publish their own session document.
+    match /operatorSessions/{uid} {
+      allow read: if signedIn();
+      allow create, update: if isOfficer()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.guideId is string
+        && request.resource.data.operatorName is string
+        && request.resource.data.online is bool
+        && request.resource.data.state is map;
+      allow delete: if isOfficer() && request.auth.uid == uid;
+    }
+
+    // A signed-in non-officer may submit one request document using their own UID.
+    // Only admins can review or change requests. The client cannot approve itself.
+    match /officerAccessRequests/{uid} {
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && !isOfficer()
+        && !exists(/databases/$(database)/documents/officerAccessRequests/$(uid))
+        && request.resource.data.keys().hasAll(['uid', 'email', 'name', 'teamRole', 'status', 'requestedAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'name', 'teamRole', 'status', 'requestedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 200
+        && request.resource.data.teamRole is string
+        && request.resource.data.teamRole.size() > 0
+        && request.resource.data.teamRole.size() <= 200
+        && request.resource.data.status == 'pending'
+        && request.resource.data.requestedAt == request.time;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // Candidate rules for the development emulator.
+    function liveGuide(guideId) {
+      return /databases/$(database)/documents/guides/$(guideId);
+    }
+    function liveIdentity(data, guideId) {
+      return data.keys().hasOnly(['schema','programId','generation','revision','actor','lastOperation',
+          'startedAt','receipts','layout','updatedAt'])
+        && data.schema == 1 && data.programId == guideId
+        && data.generation is string && data.generation.size() == 36
+        && data.actor == request.auth.uid && data.updatedAt == request.time
+        && data.lastOperation is string && data.lastOperation.size() <= 36
+        && data.revision is int && data.layout.keys().hasOnly(['value','version'])
+        && data.layout.version is string && data.layout.version.size() <= 36
+        && data.layout.value.keys().hasOnly(['sections','items','order'])
+        && data.layout.value.sections is list && data.layout.value.sections.size() <= 2000
+        && data.layout.value.items is list && data.layout.value.items.size() <= 5000
+        && (data.layout.value.order == null || (data.layout.value.order is list && data.layout.value.order.size() <= 7000))
+        && data.receipts is map && data.receipts.size() <= 1000
+        && exists(liveGuide(guideId));
+    }
+    function liveReader(guideId) {
+      return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && exists(liveGuide(guideId)) && (isOfficer()
+          || get(liveGuide(guideId)).data.get('type','PROGRAM_FLOW') == 'PROGRAM_FLOW');
+    }
+    match /livePrograms/{guideId}/state/head {
+      allow get, list: if liveReader(guideId);
+      allow create: if isOfficer() && liveIdentity(request.resource.data, guideId)
+        && request.resource.data.revision == 0 && request.resource.data.startedAt == null
+        && request.resource.data.lastOperation == '' && request.resource.data.receipts.size() == 0;
+      allow update: if isOfficer() && liveIdentity(request.resource.data, guideId)
+        && request.resource.data.generation == resource.data.generation
+        && request.resource.data.revision == resource.data.revision + 1
+        && (
+          (request.resource.data.lastOperation == 'start' && resource.data.startedAt == null
+            && request.resource.data.startedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                ['actor','lastOperation','revision','startedAt','updatedAt']))
+          ||
+          (request.resource.data.lastOperation.size() == 36
+            && request.resource.data.startedAt == resource.data.startedAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                ['actor','lastOperation','revision','receipts','layout','updatedAt']))
+        );
+      allow delete: if isAdmin() && !exists(liveGuide(guideId));
+    }
+    match /livePrograms/{guideId}/state/{bucket} {
+      allow get, list: if liveReader(guideId);
+      allow create, update: if bucket.matches('meta|b[0-9]|b[1-5][0-9]|b6[0-3]')
+        && isOfficer() && request.resource.data.keys().hasOnly(['generation','revision','actor','updatedAt','fields'])
+        && request.resource.data.fields is map && request.resource.data.fields.size() <= 12000
+        && request.resource.data.generation == getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.generation
+        && request.resource.data.revision == getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.revision
+        && request.resource.data.actor == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.actor == request.auth.uid
+        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.lastOperation != 'start';
+      allow delete: if isAdmin() && !exists(liveGuide(guideId));
+    }
+    match /liveClocks/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['at']) && request.resource.data.at == request.time;
+    }
+
+    // Deny all other collections by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

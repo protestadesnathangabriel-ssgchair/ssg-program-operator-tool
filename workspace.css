@@ -95,3 +95,7 @@ button.media-result { display: block; width: 100%; border: 0; border-bottom: 1px
 }
 .lyric-workspace-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .lyric-workspace-tabs [aria-pressed="true"] { background: var(--navy); color: #fff; }
+
+#guideLiveStatus { font-variant-numeric: tabular-nums; }
+#guideLiveRecovery[hidden], #guideLiveDismiss[hidden] { display: none; }
+#displayContent, .tech-scroll { overflow-anchor: none; }
