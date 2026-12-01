@@ -127,3 +127,26 @@ test('a stale snapshot cannot clear a newer unacknowledged batch',async()=>{
     assert.equal(engine.pending(),0);
   }finally{engine.close();}
 });
+
+test('typed storage codec round-trips mixed order and immutable field identities',()=>{
+  require('../live-schema.js');
+  const layout={
+    sections:[{id:'one',items:['a','b']},{id:'two',items:['d']}],
+    items:['opening','close'],
+    order:['item:opening','section:two','section:one','item:close']
+  };
+  const packed=SSGLiveSchema.pack(layout);
+  assert.equal(packed.order,'I:opening;S:two;I:d;!S:one;I:a;I:b;!I:close;');
+  const restored=SSGLiveSchema.unpack(packed);
+  assert.deepEqual(restored.order,layout.order);
+  assert.deepEqual(restored.sections,[layout.sections[1],layout.sections[0]]);
+  assert.throws(()=>SSGLiveSchema.pack({...layout,items:['invalid/id'],order:[]}),/identifier/);
+  const original=SSGLiveModel.seed({id:'guide',type:'PROGRAM_FLOW',title:'Typed',visibility:'PUBLIC',
+    sections:[],standaloneItems:[{id:'opening',number:'',notes:'Keep',role:'admin'}]});
+  const typed=SSGLiveSchema.group(original.fields);
+  assert.deepEqual(Object.keys(typed.get('i_opening').fields),['number','notes']);
+  assert.equal(typed.get('meta').fields.visibility,undefined);
+  const reassembled={layout:original.fields.layout};
+  for(const record of typed.values())SSGLiveSchema.append(reassembled,record);
+  assert.deepEqual(reassembled,original.fields);
+});

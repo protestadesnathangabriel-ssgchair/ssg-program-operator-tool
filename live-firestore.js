@@ -12,42 +12,19 @@
       if(expected&&uid!==expected)throw error('Account changed','permission-denied');
       return uid;
     }
+    const codec=SSGLiveSchema;
     function collect(snapshot){
       const header=snapshot.docs.find(document=>document.id==='head')?.data();
       if(!header)return null;
-      if(header.schema!==1)throw error('Unsupported live schema','failed-precondition');
-      const fields={layout:header.layout};
+      if(header.schema!==2)throw error('Unsupported live schema','failed-precondition');
+      const fields={layout:{...header.layout,value:codec.unpack(header.layout.value)}};
       for(const document of snapshot.docs){
         if(document.id==='head')continue;
-        const bucket=document.data();
-        if(bucket.generation!==header.generation)continue;
-        for(const [key,field] of Object.entries(bucket.fields)){
-          if(!/^(?:[0-9a-f]{2}){3,750}$/.test(key)||!field||typeof field.version!=='string'){
-            throw error('Unsupported live field format','failed-precondition');
-          }
-          Object.defineProperty(fields,key,{value:field,enumerable:true});
-        }
+        const record=document.data();
+        if(record.generation===header.generation)codec.append(fields,record);
       }
       const {layout,...state}=header;
       return {...state,fields};
-    }
-    function bucketKey(key){
-      if(key==='layout')return 'head';
-      const [kind,id]=SSGLiveModel.pathOf(key);
-      if(kind==='program')return 'meta';
-      let hash=2166136261;
-      for(const char of kind+':'+id)hash=Math.imul(hash^char.charCodeAt(0),16777619);
-      return 'b'+(hash>>>0)%64;
-    }
-    function group(entries){
-      const buckets=new Map();
-      for(const [key,value] of Object.entries(entries)){
-        const name=bucketKey(key);
-        if(name==='head')continue;
-        if(!buckets.has(name))buckets.set(name,{});
-        buckets.get(name)[key]=value;
-      }
-      return buckets;
     }
     async function seed(id,expected){
       const actor=user(expected);
@@ -56,10 +33,10 @@
         if(current.exists)return;
         const snapshot=await tx.get(saved(id));
         if(!snapshot.exists)throw error('Save the new program first','not-found');
-        const {fields,...state}=SSGLiveModel.seed({...snapshot.data(),id});
-        tx.set(head(id),{...state,actor,layout:fields.layout,updatedAt:stamp()});
-        for(const [bucket,values] of group(fields)){
-          tx.set(records(id).doc(bucket),{generation:state.generation,revision:0,actor,updatedAt:stamp(),fields:values});
+        const {fields,...state}=SSGLiveModel.seed({...snapshot.data(),id,type:snapshot.data().type||'PROGRAM_FLOW'});
+        tx.set(head(id),{...state,schema:2,actor,layout:{...fields.layout,value:codec.pack(fields.layout.value)},updatedAt:stamp()});
+        for(const [path,record] of codec.group(fields)){
+          tx.set(records(id).doc(path),{...record,generation:state.generation,revision:0,actor,updatedAt:stamp()});
         }
       });
     }
@@ -70,34 +47,35 @@
       },networkError);
     }
     async function commit(id,batch,expected){
-      const actor=user(expected), buckets=group(batch.changes);
+      const actor=user(expected), buckets=codec.group(batch.changes);
       let observed=-1;
       for(let attempt=0;attempt<4;attempt++){
         try{
           return await db.runTransaction(async tx=>{
             const snapshot=await tx.get(head(id));
             const header=snapshot.data();
-            if(!header||header.schema!==1||header.generation!==batch.generation)return {conflict:'generation'};
+            if(!header||header.schema!==2||header.generation!==batch.generation)return {conflict:'generation'};
             observed=header.revision;
             if((header.receipts[batch.client]||0)>=batch.sequence)return {committed:true};
             const loaded=await Promise.all([...buckets.keys()].map(name=>tx.get(records(id).doc(name))));
-            const currentFields={layout:header.layout};
-            for(const record of loaded)if(record.exists)Object.assign(currentFields,record.data().fields);
+            const currentFields={layout:{...header.layout,value:codec.unpack(header.layout.value)}};
+            for(const record of loaded)if(record.exists)codec.append(currentFields,record.data());
             const result=SSGLiveModel.apply({...header,fields:currentFields},batch,actor);
             if(result.conflict)return {conflict:result.conflict};
             const next=result.state;
             const values={revision:next.revision,actor,lastOperation:batch.id,updatedAt:stamp(),
-              ['receipts.'+batch.client]:batch.sequence};
-            if(batch.changes.layout)values.layout=next.fields.layout;
+              client:batch.client,sequence:batch.sequence,target:buckets.keys().next().value||'head',['receipts.'+batch.client]:batch.sequence};
+            if(batch.changes.layout)values.layout={...next.fields.layout,value:codec.pack(next.fields.layout.value)};
             tx.update(head(id),values);
-            for(const [name,changed] of buckets){
-              const fields=Object.fromEntries(Object.keys(changed).map(key=>[key,next.fields[key]]));
+            for(const [name,changed] of codec.group(Object.fromEntries(Object.keys(batch.changes)
+              .map(key=>[key,next.fields[key]])))){
+              const {fields,...identity}=changed;
               const ref=records(id).doc(name);
               const metadata={generation:header.generation,revision:next.revision,actor,updatedAt:stamp()};
               if(loaded.some(document=>document.id===name&&document.exists)){
                 const patch=Object.fromEntries(Object.entries(fields).map(([key,value])=>['fields.'+key,value]));
                 tx.update(ref,{...metadata,...patch});
-              }else tx.set(ref,{...metadata,fields});
+              }else tx.set(ref,{...identity,...metadata,fields});
             }
             return {committed:true};
           });
@@ -120,7 +98,7 @@
         if(!permanent.exists||header.data()?.revision!==snapshot.revision||header.data()?.generation!==snapshot.generation){
           throw error('Live state advanced. Save again to checkpoint the latest revision.','aborted');
         }
-        const guide=SSGLiveModel.guide(snapshot);
+        const guide=SSGLiveModel.guide(snapshot,permanent.data());
         delete guide.programStartedAt;
         guide.createdAt=permanent.data().createdAt||new Date().toISOString();
         guide.updatedAt=new Date().toISOString();
@@ -154,11 +132,12 @@
       user();
       const permanent=await saved(id).get({source:'server'});
       if(permanent.exists)throw error('The saved program still exists','failed-precondition');
-      const batch=db.batch();
-      for(const name of ['head','meta',...Array.from({length:64},(_,index)=>'b'+index)]){
-        batch.delete(records(id).doc(name));
+      const snapshot=await records(id).get({source:'server'});
+      for(let start=0;start<snapshot.docs.length;start+=400){
+        const batch=db.batch();
+        for(const document of snapshot.docs.slice(start,start+400))batch.delete(document.ref);
+        await batch.commit();
       }
-      return batch.commit();
     }
     return {seed,subscribe,commit,checkpoint,start,clock,cleanupOrphan};
   }

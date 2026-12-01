@@ -32,12 +32,16 @@ service cloud.firestore {
       allow create, delete: if isOfficer();
       allow update: if isOfficer() && (
         !exists(/databases/$(database)/documents/livePrograms/$(guideId)/state/head) ||
-        request.resource.data._liveCheckpoint == {
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title','venue','eventDate','organizersCallTime','formalStart','mainBgm','fileLink',
+          'autoNumber','hosts','sections','standaloneItems','entryOrder','createdAt','updatedAt','_liveCheckpoint','type'])
+        && request.resource.data.get('type','PROGRAM_FLOW') == resource.data.get('type','PROGRAM_FLOW')
+        && request.resource.data._liveCheckpoint == {
           'generation': get(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.generation,
           'revision': get(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.revision,
           'savedAt': request.time,
           'actor': request.auth.uid
-        }
+        })
       );
     }
 
@@ -58,11 +62,7 @@ service cloud.firestore {
     // Live editor drafts are separate from permanent saved guides. Signed-in users
     // may follow the current draft; only approved officers may publish it.
     match /guideLiveDrafts/{guideId} {
-      allow read: if signedIn();
-      allow create, update: if isOfficer()
-        && request.resource.data.guideId == guideId
-        && request.resource.data.updatedBy == request.auth.uid
-        && request.resource.data.state is map;
+      allow read, create, update: if false;
       allow delete: if isAdmin();
     }
 
@@ -106,21 +106,50 @@ service cloud.firestore {
     function liveGuide(guideId) {
       return /databases/$(database)/documents/guides/$(guideId);
     }
+    function uuid(value) {
+      return value is string && value.matches('[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}');
+    }
+    function identifier(value) {
+      return value is string && value.matches('[A-Za-z0-9_-]{1,128}');
+    }
+    function validLayout(layout) {
+      let order = layout.value.order;
+      let tokens = order.replace('!', '').split(';');
+      return layout.keys().hasOnly(['value','version'])
+        && (layout.version == '' || uuid(layout.version))
+        && layout.value.keys().hasOnly(['order','legacy'])
+        && layout.value.legacy is bool
+        && order is string && order.size() <= 64000 && tokens.size() <= 401
+        && tokens.size() == tokens.toSet().size()
+        && order.matches('(I:[A-Za-z0-9_-]{1,128};|S:[A-Za-z0-9_-]{1,128};(I:[A-Za-z0-9_-]{1,128};)*!)*');
+    }
     function liveIdentity(data, guideId) {
       return data.keys().hasOnly(['schema','programId','generation','revision','actor','lastOperation',
-          'startedAt','receipts','layout','updatedAt'])
-        && data.schema == 1 && data.programId == guideId
-        && data.generation is string && data.generation.size() == 36
+          'startedAt','receipts','layout','updatedAt','client','sequence','target'])
+        && data.schema == 2 && data.programId == guideId && identifier(guideId)
+        && uuid(data.generation)
         && data.actor == request.auth.uid && data.updatedAt == request.time
-        && data.lastOperation is string && data.lastOperation.size() <= 36
-        && data.revision is int && data.layout.keys().hasOnly(['value','version'])
-        && data.layout.version is string && data.layout.version.size() <= 36
-        && data.layout.value.keys().hasOnly(['sections','items','order'])
-        && data.layout.value.sections is list && data.layout.value.sections.size() <= 2000
-        && data.layout.value.items is list && data.layout.value.items.size() <= 5000
-        && (data.layout.value.order == null || (data.layout.value.order is list && data.layout.value.order.size() <= 7000))
+        && data.revision is int && validLayout(data.layout)
         && data.receipts is map && data.receipts.size() <= 1000
         && exists(liveGuide(guideId));
+    }
+    function validReceipt(before, after) {
+      let client = after.client;
+      return client is string && client.split(':').size() == 2
+        && client.split(':')[0] == request.auth.uid && uuid(client.split(':')[1])
+        && after.sequence is int && after.sequence > before.receipts.get(client,0)
+        && after.sequence <= 2147483647
+        && after.receipts[client] == after.sequence
+        && after.receipts.diff(before.receipts).affectedKeys().hasOnly([client]);
+    }
+    function hasWriteWitness(before, after, guideId) {
+      let path = /databases/$(database)/documents/livePrograms/$(guideId)/state/$(after.target);
+      return (after.target == 'head' && before.layout.value != after.layout.value)
+        || (after.target is string && after.target.matches('meta|[is]_[A-Za-z0-9_-]{1,128}')
+          && getAfter(path).data.revision == after.revision
+          && getAfter(path).data.generation == after.generation
+          && getAfter(path).data.updatedAt == request.time
+          && getAfter(path).data.actor == request.auth.uid);
     }
     function liveReader(guideId) {
       return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'
@@ -131,7 +160,7 @@ service cloud.firestore {
       allow get, list: if liveReader(guideId);
       allow create: if isOfficer() && liveIdentity(request.resource.data, guideId)
         && request.resource.data.revision == 0 && request.resource.data.startedAt == null
-        && request.resource.data.lastOperation == '' && request.resource.data.receipts.size() == 0;
+        && request.resource.data.lastOperation == '' && request.resource.data.layout.version == '' && request.resource.data.receipts.size() == 0;
       allow update: if isOfficer() && liveIdentity(request.resource.data, guideId)
         && request.resource.data.generation == resource.data.generation
         && request.resource.data.revision == resource.data.revision + 1
@@ -141,25 +170,125 @@ service cloud.firestore {
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                 ['actor','lastOperation','revision','startedAt','updatedAt']))
           ||
-          (request.resource.data.lastOperation.size() == 36
+          (uuid(request.resource.data.lastOperation) && validReceipt(resource.data,request.resource.data)
+            && hasWriteWitness(resource.data,request.resource.data,guideId)
+            && (request.resource.data.layout == resource.data.layout || request.resource.data.layout.version == request.resource.data.lastOperation)
             && request.resource.data.startedAt == resource.data.startedAt
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
-                ['actor','lastOperation','revision','receipts','layout','updatedAt']))
+                ['actor','lastOperation','revision','receipts','layout','updatedAt','client','sequence','target']))
         );
       allow delete: if isAdmin() && !exists(liveGuide(guideId));
     }
-    match /livePrograms/{guideId}/state/{bucket} {
-      allow get, list: if liveReader(guideId);
-      allow create, update: if bucket.matches('meta|b[0-9]|b[1-5][0-9]|b6[0-3]')
-        && isOfficer() && request.resource.data.keys().hasOnly(['generation','revision','actor','updatedAt','fields'])
-        && request.resource.data.fields is map && request.resource.data.fields.size() <= 12000
-        && request.resource.data.generation == getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.generation
-        && request.resource.data.revision == getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.revision
-        && request.resource.data.actor == request.auth.uid
-        && request.resource.data.updatedAt == request.time
-        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.actor == request.auth.uid
-        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.updatedAt == request.time
-        && getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data.lastOperation != 'start';
+    function validHosts(value) {
+      return value is list && value.size() <= 16
+        && (value.size() <= 0 || (value[0].keys().hasOnly(['name','color']) && value[0].name is string && value[0].name.size() <= 120 && value[0].color is string && value[0].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 1 || (value[1].keys().hasOnly(['name','color']) && value[1].name is string && value[1].name.size() <= 120 && value[1].color is string && value[1].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 2 || (value[2].keys().hasOnly(['name','color']) && value[2].name is string && value[2].name.size() <= 120 && value[2].color is string && value[2].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 3 || (value[3].keys().hasOnly(['name','color']) && value[3].name is string && value[3].name.size() <= 120 && value[3].color is string && value[3].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 4 || (value[4].keys().hasOnly(['name','color']) && value[4].name is string && value[4].name.size() <= 120 && value[4].color is string && value[4].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 5 || (value[5].keys().hasOnly(['name','color']) && value[5].name is string && value[5].name.size() <= 120 && value[5].color is string && value[5].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 6 || (value[6].keys().hasOnly(['name','color']) && value[6].name is string && value[6].name.size() <= 120 && value[6].color is string && value[6].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 7 || (value[7].keys().hasOnly(['name','color']) && value[7].name is string && value[7].name.size() <= 120 && value[7].color is string && value[7].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 8 || (value[8].keys().hasOnly(['name','color']) && value[8].name is string && value[8].name.size() <= 120 && value[8].color is string && value[8].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 9 || (value[9].keys().hasOnly(['name','color']) && value[9].name is string && value[9].name.size() <= 120 && value[9].color is string && value[9].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 10 || (value[10].keys().hasOnly(['name','color']) && value[10].name is string && value[10].name.size() <= 120 && value[10].color is string && value[10].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 11 || (value[11].keys().hasOnly(['name','color']) && value[11].name is string && value[11].name.size() <= 120 && value[11].color is string && value[11].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 12 || (value[12].keys().hasOnly(['name','color']) && value[12].name is string && value[12].name.size() <= 120 && value[12].color is string && value[12].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 13 || (value[13].keys().hasOnly(['name','color']) && value[13].name is string && value[13].name.size() <= 120 && value[13].color is string && value[13].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 14 || (value[14].keys().hasOnly(['name','color']) && value[14].name is string && value[14].name.size() <= 120 && value[14].color is string && value[14].color.matches('#[a-fA-F0-9]{6}')))
+        && (value.size() <= 15 || (value[15].keys().hasOnly(['name','color']) && value[15].name is string && value[15].name.size() <= 120 && value[15].color is string && value[15].color.matches('#[a-fA-F0-9]{6}')))
+        ;
+    }
+    function allowedValue(value, type, max) {
+      return (type == 'text' && value is string && value.size() <= max)
+        || (type == 'boolean' && value is bool)
+        || (type == 'color' && value is string && value.matches('(|#[a-fA-F0-9]{6})'))
+        || (type == 'hosts' && validHosts(value))
+        || (type == 'type' && value in ['PROGRAM_FLOW','PROGRAM_SEQUENCE']);
+    }
+    function validField(field, type, max, version, member) {
+      return field.version == version && (
+        (field.keys().hasOnly(['deleted','version']) && field.deleted == true)
+        || (member && field.keys().hasOnly(['value','version']) && allowedValue(field.value,type,max))
+      );
+    }
+    function programFields(fields, old, version, member) {
+      let changed = fields.diff(old).affectedKeys();
+      return fields.keys().hasOnly(['title','eventDate','venue','organizersCallTime','formalStart','mainBgm','fileLink','autoNumber','hosts','type'])
+        && (!changed.hasAny(['title']) || validField(fields['title'],'text',500,version,member))
+        && (!changed.hasAny(['eventDate']) || validField(fields['eventDate'],'text',40,version,member))
+        && (!changed.hasAny(['venue']) || validField(fields['venue'],'text',500,version,member))
+        && (!changed.hasAny(['organizersCallTime']) || validField(fields['organizersCallTime'],'text',80,version,member))
+        && (!changed.hasAny(['formalStart']) || validField(fields['formalStart'],'text',80,version,member))
+        && (!changed.hasAny(['mainBgm']) || validField(fields['mainBgm'],'text',2048,version,member))
+        && (!changed.hasAny(['fileLink']) || validField(fields['fileLink'],'text',2048,version,member))
+        && (!changed.hasAny(['autoNumber']) || validField(fields['autoNumber'],'boolean',0,version,member))
+        && (!changed.hasAny(['hosts']) || validField(fields['hosts'],'hosts',0,version,member))
+        && (!changed.hasAny(['type']) || validField(fields['type'],'type',0,version,member))
+        ;
+    }
+    function sectionFields(fields, old, version, member) {
+      let changed = fields.diff(old).affectedKeys();
+      return fields.keys().hasOnly(['title','number','startTime','endTime','notes','color','manualNumber','_manualStart','_manualEnd'])
+        && (!changed.hasAny(['title']) || validField(fields['title'],'text',500,version,member))
+        && (!changed.hasAny(['number']) || validField(fields['number'],'text',80,version,member))
+        && (!changed.hasAny(['startTime']) || validField(fields['startTime'],'text',80,version,member))
+        && (!changed.hasAny(['endTime']) || validField(fields['endTime'],'text',80,version,member))
+        && (!changed.hasAny(['notes']) || validField(fields['notes'],'text',16000,version,member))
+        && (!changed.hasAny(['color']) || validField(fields['color'],'color',0,version,member))
+        && (!changed.hasAny(['manualNumber']) || validField(fields['manualNumber'],'boolean',0,version,member))
+        && (!changed.hasAny(['_manualStart']) || validField(fields['_manualStart'],'boolean',0,version,member))
+        && (!changed.hasAny(['_manualEnd']) || validField(fields['_manualEnd'],'boolean',0,version,member))
+        ;
+    }
+    function itemFields(fields, old, version, member) {
+      let changed = fields.diff(old).affectedKeys();
+      return fields.keys().hasOnly(['title','number','startTime','endTime','trt','media','link','mediaUrl','participants','notes','color','manualNumber','_manualStart','_manualEnd','_manualTrt'])
+        && (!changed.hasAny(['title']) || validField(fields['title'],'text',500,version,member))
+        && (!changed.hasAny(['number']) || validField(fields['number'],'text',80,version,member))
+        && (!changed.hasAny(['startTime']) || validField(fields['startTime'],'text',80,version,member))
+        && (!changed.hasAny(['endTime']) || validField(fields['endTime'],'text',80,version,member))
+        && (!changed.hasAny(['trt']) || validField(fields['trt'],'text',80,version,member))
+        && (!changed.hasAny(['media']) || validField(fields['media'],'text',2048,version,member))
+        && (!changed.hasAny(['link']) || validField(fields['link'],'text',2048,version,member))
+        && (!changed.hasAny(['mediaUrl']) || validField(fields['mediaUrl'],'text',2048,version,member))
+        && (!changed.hasAny(['participants']) || validField(fields['participants'],'text',16000,version,member))
+        && (!changed.hasAny(['notes']) || validField(fields['notes'],'text',32000,version,member))
+        && (!changed.hasAny(['color']) || validField(fields['color'],'color',0,version,member))
+        && (!changed.hasAny(['manualNumber']) || validField(fields['manualNumber'],'boolean',0,version,member))
+        && (!changed.hasAny(['_manualStart']) || validField(fields['_manualStart'],'boolean',0,version,member))
+        && (!changed.hasAny(['_manualEnd']) || validField(fields['_manualEnd'],'boolean',0,version,member))
+        && (!changed.hasAny(['_manualTrt']) || validField(fields['_manualTrt'],'boolean',0,version,member))
+        ;
+    }
+    function validRecord(data, old, record, session, guideId) {
+      let tokens = session.layout.value.order.replace('!', '').split(';');
+      return data.keys().hasOnly(['kind','id','generation','revision','actor','updatedAt','fields'])
+        && identifier(data.id) && data.fields is map
+        && data.generation == session.generation && data.revision == session.revision
+        && data.actor == request.auth.uid && session.actor == request.auth.uid
+        && data.updatedAt == request.time && session.updatedAt == request.time
+        && session.lastOperation != 'start'
+        && (
+          (data.kind == 'program' && record == 'meta' && data.id == 'meta'
+            && programFields(data.fields,old,session.lastOperation,true)
+            && data.fields.type.value == get(liveGuide(guideId)).data.get('type','PROGRAM_FLOW'))
+          || (data.kind == 'item' && record == 'i_'+data.id
+            && itemFields(data.fields,old,session.lastOperation,tokens.hasAny(['I:'+data.id])))
+          || (data.kind == 'section' && record == 's_'+data.id
+            && sectionFields(data.fields,old,session.lastOperation,tokens.hasAny(['S:'+data.id])))
+        );
+    }
+    match /livePrograms/{guideId}/state/{record} {
+      allow get, list: if liveReader(guideId) || (isAdmin() && !exists(liveGuide(guideId)));
+      allow create: if record != 'head' && isOfficer() && validRecord(request.resource.data,{},record,
+        getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data,guideId);
+      allow update: if record != 'head' && isOfficer()
+        && request.resource.data.kind == resource.data.kind && request.resource.data.id == resource.data.id
+        && request.resource.data.generation == resource.data.generation
+        && request.resource.data.revision > resource.data.revision
+        && validRecord(request.resource.data,resource.data.fields,record,
+          getAfter(/databases/$(database)/documents/livePrograms/$(guideId)/state/head).data,guideId);
       allow delete: if isAdmin() && !exists(liveGuide(guideId));
     }
     match /liveClocks/{uid} {

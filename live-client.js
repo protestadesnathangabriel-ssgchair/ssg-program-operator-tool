@@ -28,7 +28,7 @@
     let remote=null, projection=null, queue=[], recoveries=[], sequence=0;
     let closed=false, busy=false, sealed='', awaiting='', ready=false, confirmed=false, blocked=false;
     let timer=null, retry=null, ackTimer=null, retryDelay=300, unsubscribe, durability=Promise.resolve(), storageFailed=false;
-    let early=baseline;
+    let early=baseline, lastInput=-Infinity, burst=false;
     const online=()=>globalThis.navigator?.onLine!==false;
     function status() {
       onStatus(blocked?'Sync failed':recoveries.length?'Conflict':storageFailed?'Local storage unavailable':
@@ -78,7 +78,9 @@
     }
     function schedule() {
       if(closed || blocked || busy || awaiting || timer || retry || !confirmed || !online() || !queue.length) return;
-      timer=setTimeout(()=>{timer=null;flush();},180);
+      const windowMs=burst?420:180;
+      const age=queue[0].queuedAt===undefined?0:Math.max(0,Date.now()-queue[0].queuedAt);
+      timer=setTimeout(()=>{timer=null;flush();},Math.max(0,windowMs-age));
     }
     async function flush() {
       if(closed || blocked || busy || awaiting || !confirmed || !online() || !queue.length) return;
@@ -182,8 +184,11 @@
         };
         queue[queue.length-1]={...tail,changes};
       }else {
-        queue.push({id:crypto.randomUUID(),client,sequence:++sequence,generation:projection.generation,changes:delta});
+        queue.push({id:crypto.randomUUID(),client,sequence:++sequence,generation:projection.generation,queuedAt:Date.now(),changes:delta});
       }
+      const now=performance.now();
+      burst=now-lastInput<200;
+      lastInput=now;
       persist();
       projection=projected();
       status();

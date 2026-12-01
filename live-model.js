@@ -1,8 +1,12 @@
 /* Version 1 live state. One transaction orders a batch of independently versioned fields. */
 ((root) => {
   const structural = 'layout';
-  const excluded = new Set(['id', 'sections', 'standaloneItems', 'entryOrder', 'updatedAt',
-    'createdAt', 'isOwner', 'canEdit', 'programStartedAt', '_liveDraftUpdatedAt', '_liveCheckpoint']);
+  const schema={
+    program:{title:500,eventDate:40,venue:500,organizersCallTime:80,formalStart:80,mainBgm:2048,fileLink:2048,autoNumber:'boolean',hosts:'hosts',type:'type'},
+    section:{title:500,number:80,startTime:80,endTime:80,notes:16000,color:'color',manualNumber:'boolean',_manualStart:'boolean',_manualEnd:'boolean'},
+    item:{title:500,number:80,startTime:80,endTime:80,trt:80,media:2048,link:2048,mediaUrl:2048,participants:16000,notes:32000,color:'color',manualNumber:'boolean',_manualStart:'boolean',_manualEnd:'boolean',_manualTrt:'boolean'}
+  };
+  const validId=id=>typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);
   function equal(a,b) {
     if(a===b)return true;
     if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
@@ -22,7 +26,7 @@
   function fields(guide) {
     const result = {};
     for (const [name,value] of Object.entries(guide)) {
-      if (!excluded.has(name) && value !== undefined) result[fieldKey(['program',name])] = value;
+      if (Object.hasOwn(schema.program,name) && value !== undefined) result[fieldKey(['program',name])] = value;
     }
     result[structural] = {
       sections:(guide.sections||[]).map(section=>({id:section.id,items:(section.items||[]).map(item=>item.id)})),
@@ -30,9 +34,9 @@
       order:guide.entryOrder ?? null
     };
     for (const [kind,record] of rows(guide)) {
-      if (typeof record.id !== 'string' || !record.id) throw Error('Live records require stable IDs');
+      if (!validId(record.id)) throw Error('Live records require stable IDs');
       for (const [name,value] of Object.entries(record)) {
-        if (name!=='id' && name!=='items' && value!==undefined) result[fieldKey([kind,record.id,name])]=value;
+        if (Object.hasOwn(schema[kind],name) && value!==undefined) result[fieldKey([kind,record.id,name])]=value;
       }
     }
     return result;
@@ -40,7 +44,12 @@
 
   function guide(state, fallback={}) {
     const data={...fallback,id:state.programId};
-    const records=new Map();
+    const records=new Map(rows(fallback).map(([kind,record])=>{
+      const identity=JSON.stringify([kind,record.id]);
+      const legacy=Object.fromEntries(Object.entries(record).filter(([name])=>!Object.hasOwn(schema[kind],name)&&name!=='items'));
+      return [identity,legacy];
+    }));
+    for(const name of Object.keys(schema.program))delete data[name];
     for (const [key,entry] of Object.entries(state.fields)) {
       if (key===structural || entry.deleted) continue;
       const [kind,id,name]=pathOf(key);
@@ -98,5 +107,5 @@
       receipts:{...state.receipts,[batch.client]:batch.sequence},fields:updated}};
   }
 
-  root.SSGLiveModel={seed,guide,fields,changes,apply,equal,pathOf};
+  root.SSGLiveModel={seed,guide,fields,changes,apply,equal,pathOf,fieldKey,schema,validId};
 })(globalThis);

@@ -248,7 +248,7 @@
         if(!guideId) return [];
         const snap=await db.collection('operatorSessions').where('guideId','==',guideId).get();
         const now=Date.now();
-        return snap.docs.map(d=>({uid:d.id,...d.data()})).filter(x=>x.online===true&&x.updatedAt&&typeof x.updatedAt.toMillis==='function'&&(now-x.updatedAt.toMillis())<45000).map(x=>({uid:x.uid,operatorName:x.operatorName||x.email||'Online operator',email:x.email||'',guideId:x.guideId,updatedAt:x.updatedAt?.toMillis?.()||0}));
+        return snap.docs.map(d=>({uid:d.id,...d.data()})).filter(x=>x.online===true&&x.updatedAt&&typeof x.updatedAt.toMillis==='function'&&(now-x.updatedAt.toMillis())<90000).map(x=>({uid:x.uid,operatorName:x.operatorName||x.email||'Online operator',email:x.email||'',guideId:x.guideId,updatedAt:x.updatedAt?.toMillis?.()||0}));
       }
       case 'publishGuideDraft': {
         const {user}=await requireOfficer();
@@ -370,10 +370,10 @@
       clearTimeout(timer);
       if(cancelled)return;
       const now=Date.now();
-      const current=rows.filter(row=>row.online===true&&(row.updatedAt?.toMillis?.()||0)+45000>now);
+      const current=rows.filter(row=>row.online===true&&(row.updatedAt?.toMillis?.()||0)+90000>now);
       receive(current);
       if(current.length){
-        const next=Math.min(...current.map(row=>row.updatedAt.toMillis()+45000));
+        const next=Math.min(...current.map(row=>row.updatedAt.toMillis()+90000));
         timer=setTimeout(()=>publish(current),Math.max(1,next-now));
       }
     };
