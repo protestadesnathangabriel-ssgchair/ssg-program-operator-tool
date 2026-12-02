@@ -92,6 +92,7 @@ export class LiveProgram extends DurableObject {
     const row=cursor.toArray()[0];
     this.current=row?JSON.parse(row.document):null;
     this.tail=Promise.resolve();
+    this.permanentTail=Promise.resolve();
     this.instance=crypto.randomUUID();
     this.stats={sqliteReads:cursor.rowsRead,sqliteWrites:0,accepted:0,received:0,sent:0,deltaBytes:0,checkpoints:0,sockets:0};
   }
@@ -99,6 +100,11 @@ export class LiveProgram extends DurableObject {
     const next=this.tail.then(fn);
     this.tail=next.catch(()=>{});
     return next;
+  }
+  permanent(fn){
+    const operation=this.permanentTail.then(fn);
+    this.permanentTail=operation.catch(()=>{});
+    return {operation};
   }
   async persist(state){
     const json=JSON.stringify(state);
@@ -116,11 +122,12 @@ export class LiveProgram extends DurableObject {
   }
   broadcast(payload){
     const message=JSON.stringify(payload);
+    const bytes=payload.type==='delta'?encoder.encode(message).length:0;
     for(const socket of this.ctx.getWebSockets()){
       const actor=socket.deserializeAttachment();
       if(!actor||actor.expires<=Date.now()){socket.close(4001,'Authorization expired');continue;}
       this.send(socket,message);
-      if(payload.type==='delta')this.stats.deltaBytes+=encoder.encode(message).length;
+      this.stats.deltaBytes+=bytes;
     }
   }
   async fetch(request){
@@ -128,7 +135,7 @@ export class LiveProgram extends DurableObject {
       const [,id,action]=new URL(request.url).pathname.split('/');
       const actor=JSON.parse(request.headers.get('x-live-actor')||'null');
       if(!actor||actor.expires<=Date.now())throw fault(401,'Authorization expired');
-      return await this.enqueue(async()=>{
+      const result=await this.enqueue(async()=>{
         if(action==='socket'){
           if(this.current?.deleted)throw fault(404,'Program deleted');
           const [client,server]=Object.values(new WebSocketPair());
@@ -158,18 +165,24 @@ export class LiveProgram extends DurableObject {
         }
         if(action==='checkpoint'){
           if(!this.current)throw fault(409,'Live program not initialized');
-          const guide=await checkpoint(this.env,this.current,actor.uid);
-          this.stats.checkpoints++;
-          return Response.json(guide);
+          const accepted=this.current;
+          return this.permanent(async()=>{
+            const guide=await checkpoint(this.env,accepted,actor.uid);
+            this.stats.checkpoints++;
+            return Response.json(guide);
+          });
         }
         if(action==='delete'){
           if(!this.current?.deleted)await this.persist({...this.current,programId:id,deleted:true});
           for(const socket of this.ctx.getWebSockets())socket.close(4004,'Program deleted');
-          await remove(this.env,id);
-          return Response.json({deleted:true});
+          return this.permanent(async()=>{
+            await remove(this.env,id);
+            return Response.json({deleted:true});
+          });
         }
         throw fault(404,'Invalid live action');
       });
+      return result.operation?await result.operation:result;
     }catch(error){return reply(error);}
   }
   async webSocketMessage(socket,message){

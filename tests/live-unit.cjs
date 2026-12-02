@@ -150,3 +150,81 @@ test('typed storage codec round-trips mixed order and immutable field identities
   for(const record of typed.values())SSGLiveSchema.append(reassembled,record);
   assert.deepEqual(reassembled,original.fields);
 });
+
+test('socket failure during commit keeps reconnect scheduled and retries the same sealed operation',async()=>{
+  let state=model.seed(sample), failSocket, receive, admissions=0;
+  const sent=[];
+  const engine=SSGLiveClient.connect({
+    api:{
+      subscribe(_id,next,fail){
+        admissions++;
+        receive=next;
+        failSocket=fail;
+        queueMicrotask(()=>next(state,true));
+        return ()=>{};
+      },
+      async commit(_id,batch){
+        sent.push(batch.id);
+        if(sent.length===1){
+          const unavailable=Object.assign(Error('socket closed'),{code:'unavailable'});
+          failSocket(unavailable);
+          throw unavailable;
+        }
+        state=model.apply(state,batch,'officer').state;
+        receive(state,true);
+        return {committed:true};
+      }
+    },
+    baseline:sample,uid:'officer',client:'test',store:{read:async()=>null,write:async()=>{}},
+    editor:true,onState:()=>{},onStatus:()=>{}
+  });
+  try{
+    await new Promise(resolve=>setTimeout(resolve,25));
+    engine.edit(sample,next(sample,g=>g.title='Resent after reconnect'));
+    for(let i=0;i<70&&engine.pending();i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(admissions,2);
+    assert.equal(sent.length,2);
+    assert.equal(sent[0],sent[1]);
+    assert.equal(engine.pending(),0);
+    assert.equal(model.guide(state).title,'Resent after reconnect');
+  }finally{engine.close();}
+});
+
+test('slow IndexedDB writes coalesce without sending a batch before it is saved',async()=>{
+  let state=model.seed(sample), receive, latest, writes=0;
+  const first=Promise.withResolvers();
+  const store={read:async()=>null,async write(_key,value){
+    if(++writes===1)await first.promise;
+    latest=structuredClone(value);
+  }};
+  const engine=SSGLiveClient.connect({
+    api:{
+      subscribe(_id,next){receive=next;queueMicrotask(()=>next(state,true));return()=>{};},
+      async commit(_id,batch){
+        assert.deepEqual(latest.queue.find(item=>item.id===batch.id),batch);
+        state=model.apply(state,batch,'officer').state;
+        receive(state,true);
+        return {committed:true};
+      },
+      async checkpoint(){return model.guide(state);}
+    },
+    baseline:sample,uid:'officer',client:'test',store,editor:true,onState:()=>{},onStatus:()=>{}
+  });
+  try{
+    await new Promise(resolve=>setTimeout(resolve,25));
+    let previous=sample;
+    for(let i=1;i<=60;i++){
+      const edited=next(previous,g=>g.title='Burst '+i);
+      engine.edit(previous,edited);
+      previous=edited;
+    }
+    assert.equal(writes,1);
+    first.resolve();
+    assert.equal((await engine.save()).title,'Burst 60');
+    assert.equal(engine.pending(),0);
+    assert(writes<=3);
+  }finally{
+    first.resolve();
+    engine.close();
+  }
+});

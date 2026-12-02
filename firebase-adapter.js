@@ -52,17 +52,22 @@
     if(access.role!=='admin') throw err('AUTH_FORBIDDEN: Administrator access is required.','AUTH_FORBIDDEN');
     return access;
   }
+  const searchable=value=>String(value||'').toLowerCase().normalize('NFKD').replace(/\p{M}/gu,'').replace(/[^\p{L}\p{N}\s'-]/gu,' ');
   function normTerms(value){
-    return [...new Set(String(value||'').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}\s'-]/gu,' ').split(/\s+/).filter(t=>t.length>1))].slice(0,200);
+    return [...new Set(searchable(value).split(/\s+/).filter(t=>t.length>1))].slice(0,200);
   }
   async function searchByTerms(collection, q, fields, limit=200){
     const query=String(q||'').trim().toLowerCase();
     if(query.length<2) return [];
     const terms=normTerms(query);
     if(!terms.length) return [];
-    const snap=await db.collection(collection).where('searchTerms','array-contains',terms[0]).limit(limit).get();
+    const legacy=query.normalize('NFKD').replace(/[^\p{L}\p{N}\s'-]/gu,' ').split(/\s+/).find(term=>term.length>1);
+    const candidates=[...new Set([terms[0],legacy].filter(Boolean))];
+    const ref=db.collection(collection);
+    const snap=await (candidates.length===1?ref.where('searchTerms','array-contains',candidates[0]):
+      ref.where('searchTerms','array-contains-any',candidates)).limit(limit).get();
     let rows=snap.docs.map(d=>({id:d.id,...d.data()}));
-    rows=rows.filter(r=>terms.every(t=>String(r.searchText||fields.map(f=>r[f]||'').join(' ')).toLowerCase().includes(t)));
+    rows=rows.filter(r=>terms.every(t=>searchable([r.searchText,...fields.map(f=>r[f])].filter(Boolean).join(' ')).includes(t)));
     rows.sort((a,b)=>{
       const at=String(a.title||a.name||'').toLowerCase(), bt=String(b.title||b.name||'').toLowerCase();
       const score=s=>(s===query?1000:0)+(s.includes(query)?500:0);
@@ -162,12 +167,12 @@
   }
   
   function libraryDuration(row){
-    for(const value of [row.durationSeconds,row.trtSeconds,row.duration]){
+    for(const value of [row.durationSeconds,row.trtSeconds,row.duration,row.trt]){
       const seconds=Number(value);
       if(Number.isFinite(seconds)&&seconds>0)return seconds;
       if(typeof value!=='string')continue;
-      const match=/^(\d+):([0-5]\d)(?::([0-5]\d))?$/.exec(value.trim());
-      if(match){
+      const match=/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/.exec(value.trim());
+      if(match&&Number(match[2])<60&&Number(match[3]||0)<60){
         const total=match[3]===undefined?Number(match[1])*60+Number(match[2]):Number(match[1])*3600+Number(match[2])*60+Number(match[3]);
         if(total>0)return total;
       }
@@ -299,8 +304,8 @@
         return [...media,...songs.map(song=>({...song,name:song.title,url:song.link,mimeType:song.mediaType,folder:song.source}))];
       }
       case 'searchMcgiSongs': {
-        const rows=await searchByTerms('songLibrary',a[0],['title','link','searchText']);
-        return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||'',mediaType:r.mediaType||r.mimeType||'',durationSeconds:libraryDuration(r)}));
+        const rows=await searchByTerms('songLibrary',a[0],['title','name','link','url']);
+        return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||r.url||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||'',mediaType:r.mediaType||r.mimeType||'',durationSeconds:libraryDuration(r)}));
       }
       case 'searchMcgiLyrics': {
         const rows=await searchByTerms('lyricsLibrary',a[0],['title','content','version','searchText']);
@@ -310,11 +315,11 @@
       case 'getMcgiLyric': {
         const id=String(a[0]||''); const s=await db.collection('lyricsLibrary').doc(id).get();
         if(!s.exists) throw err('Lyric not found in the imported Firestore library.');
-        const r=s.data(); return {success:true,id:s.id,name:r.title||'',version:r.version||'',path:'MCGI Lyrics Database',url:'',modified:r.modified||'',tags:r.version||'',content:r.content||''};
+        const r=s.data(); return {success:true,id:s.id,name:r.title||r.name||'',version:r.version||'',path:'MCGI Lyrics Database',url:'',modified:r.modified||'',tags:r.version||'',content:r.content||''};
       }
       case 'searchMcgiMedia': {
-        const rows=await searchByTerms('mediaLibrary',a[0],['name','folder','mimeType','searchText'],100);
-        return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||'',url:r.url||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:libraryDuration(r)}));
+        const rows=await searchByTerms('mediaLibrary',a[0],['name','title','folder','mimeType','mediaType'],100);
+        return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||r.mediaType||'',url:r.url||r.link||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:libraryDuration(r)}));
       }
       case 'getMcgiMediaDuration': return {success:false,durationSeconds:null,message:'Automatic Google Drive video-duration lookup is not available in the GitHub Pages + Spark configuration. Enter duration manually or use the media link.'};
       case 'warmupLibraries': return {success:true,message:'Firestore libraries are ready.'};
@@ -324,7 +329,7 @@
       case 'saveLyricLineup': {
         const p=a[0]||{}, id=String(p.id||('LINEUP_'+crypto.randomUUID().replace(/-/g,'').slice(0,14))), now=new Date().toISOString();
         await db.collection('lineups').doc(id).set({name:String(p.name||'Untitled lineup'),owner:auth.currentUser.uid,createdAt:p.createdAt||now,updatedAt:now,payload:p});
-        return {success:true,id,message:'Lineup saved.'};
+        return {success:true,id,name:String(p.name||'Untitled lineup'),message:'Lineup saved.'};
       }
       case 'getLyricLineups': {
         const snap=await db.collection('lineups').where('owner','==',auth.currentUser.uid).get();
@@ -333,7 +338,8 @@
       case 'loadLyricLineup': {
         const s=await db.collection('lineups').doc(String(a[0]||'')).get();
         if(!s.exists || s.data().owner!==auth.currentUser.uid) return null;
-        return {...s.data().payload,id:s.id};
+        const row=s.data();
+        return {id:s.id,name:row.name,payload:row.payload?.payload??row.payload};
       }
       case 'deleteLyricLineup': {
         const s=await db.collection('lineups').doc(String(a[0]||'')).get();

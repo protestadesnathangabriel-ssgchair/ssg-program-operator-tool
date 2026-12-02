@@ -29,6 +29,7 @@
     let closed=false, busy=false, sealed='', awaiting='', ready=false, confirmed=false, blocked=false;
     let timer=null, retry=null, ackTimer=null, retryDelay=300, unsubscribe, durability=Promise.resolve(), storageFailed=false;
     let early=baseline, lastInput=-Infinity, burst=false;
+    let writing=false, nextWrite=null, retries=0, saveThrough=0;
     const online=()=>globalThis.navigator?.onLine!==false;
     function status() {
       onStatus(blocked?'Sync failed':recoveries.length?'Conflict':storageFailed?'Local storage unavailable':
@@ -37,8 +38,23 @@
     function persist() {
       if(!editor) return;
       const cached=remote?{...remote,startedAt:remote.startedAt?.toMillis?.()??remote.startedAt,updatedAt:null}:null;
-      const value=structuredClone({queue,recoveries,sequence,cached,early:early===baseline?null:early});
-      durability=durability.then(()=>store.write(key,value)).catch(()=>{storageFailed=true;status();});
+      if(!nextWrite){
+        nextWrite={};
+        durability=new Promise(resolve=>{nextWrite.done=resolve;});
+      }
+      nextWrite.value={queue:queue.slice(),recoveries:recoveries.slice(),sequence,cached,early:early===baseline?null:early};
+      if(!writing)writePending();
+    }
+    async function writePending(){
+      writing=true;
+      while(nextWrite){
+        const pending=nextWrite;
+        nextWrite=null;
+        try{await store.write(key,pending.value);}
+        catch{storageFailed=true;status();}
+        finally{pending.done();}
+      }
+      writing=false;
     }
     function projected() {
       let state=remote;
@@ -72,6 +88,7 @@
       }
     }
     function retryLater(action) {
+      retries++;
       clearTimeout(retry);
       retry=setTimeout(()=>{retry=null;action();},retryDelay+Math.floor(Math.random()*150));
       retryDelay=Math.min(15000,retryDelay*2);
@@ -108,7 +125,7 @@
         failed=true;
         awaiting='';
         if(fatal(error)){blocked=true;unsubscribe?.();console.warn('Live write rejected:',error.code);}
-        else retryLater(flush);
+        else if(confirmed) retryLater(flush);
       } finally {
         busy=false;
         emit();
@@ -177,7 +194,7 @@
       const delta=model.changes(before,after,projection);
       if(!Object.keys(delta).length) return;
       const tail=queue.at(-1);
-      if(tail && tail.id!==sealed && tail.generation===projection.generation){
+      if(tail && tail.id!==sealed && tail.sequence>saveThrough && tail.generation===projection.generation){
         const changes={...tail.changes};
         for(const [field,change] of Object.entries(delta)) changes[field]={
           ...change,expected:tail.changes[field]?.expected??change.expected
@@ -209,15 +226,19 @@
     return {
       edit,
       pending:()=>queue.length,
+      retries:()=>retries,
+      revision:()=>remote&&{generation:remote.generation,revision:remote.revision},
       current:()=>projection?model.guide(projection):early,
       recovery:()=>structuredClone({program:early!==baseline?early:projection?model.guide(projection):baseline,queue,recoveries}),
       async save(){
         await restored;
         if(!confirmed||blocked||!online()) throw Error('Reconnect before saving');
+        const target=sequence;
+        saveThrough=Math.max(saveThrough,target);
         clearTimeout(timer);
         timer=null;
         const deadline=Date.now()+12000;
-        while(queue.length||busy){
+        while(queue.some(batch=>batch.sequence<=target)){
           if(Date.now()>deadline)throw Error('Still waiting for the live acknowledgment');
           if(blocked||!online()||!confirmed) throw Error('Live changes are still pending');
           if(busy||awaiting) await new Promise(resolve=>setTimeout(resolve,40));
@@ -226,7 +247,7 @@
             if(retry && queue.length) throw Error('Live changes are still pending');
           }
         }
-        if(recoveries.length) throw Error('Download conflicting edits before checkpointing');
+        if(recoveries.some(batch=>batch.sequence<=target)) throw Error('Download conflicting edits before checkpointing');
         return api.checkpoint(id,uid);
       },
       dismissConflict(){

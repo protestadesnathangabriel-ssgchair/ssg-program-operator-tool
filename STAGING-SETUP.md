@@ -2,6 +2,8 @@
 
 **STEP 5 IN PROGRESS.** The preparation starts from hybrid commit `1dbd2967c61775baefd315e9413f9768fa3990f4`. The audited production main remains `1118284794bb8820bd8e517a4f0d12bee4c7da1f`. Use the latest reviewed staging preparation commit on `ssg-operate-v2-development`. All commands below run from that repository in Google Cloud Shell in Chrome. The physical devices only need Chrome. No cloud resources were created by this preparation.
 
+For an existing staging deployment at the previous preparation revision, use the [correction update instructions](STAGING-CORRECTION.md).
+
 ## 1. Create and confirm isolated resources
 
 - In Firebase Console create a separate **Spark** project, preferably `ssg-operate-v2-staging`. Enable the default Firestore database in Native mode. Leave Analytics optional. In Hosting confirm that the actual site is `ssg-operate-v2-staging` or a staging-suffixed variant. The browser will use its canonical `https://SITE.web.app` address. Use no custom or production domains.

@@ -1,9 +1,12 @@
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {targets} from './prepare.mjs';
+import {libraryFixtures} from './library-fixtures.mjs';
 
 const c=targets(JSON.parse(readFileSync(process.argv[2],'utf8')));
 if(process.argv[3]!==c.firebaseProject)throw Error('Repeat the explicit staging project ID to provision fixtures');
+const mode=process.argv[4];
+if(process.argv.length>5||mode&&mode!=='--libraries-only')throw Error('Expected optional --libraries-only');
 const path='projects/'+c.firebaseProject+'/databases/(default)/documents';
 const endpoint='https://firestore.googleapis.com/v1/'+path;
 const scalar=value=>typeof value==='string'?{stringValue:value}:typeof value==='number'?{integerValue:String(value)}:
@@ -15,13 +18,11 @@ const flow={id:'stage-flow',type:'PROGRAM_FLOW',title:'Synthetic Flow',formalSta
   entryOrder:['section:first','item:closing']};
 const sequence={id:'stage-sequence',type:'PROGRAM_SEQUENCE',title:'Synthetic Sequence',
   sections:[{id:'takes',items:[item('take-1','TAKE ONE'),item('take-2','TAKE TWO')]}]};
-const docs={
+const docs=mode==='--libraries-only'?libraryFixtures(c.origin):{
   'guides/stage-flow':flow,
   'guides/stage-sequence':sequence,
   'guides/stage-delete':{...flow,id:'stage-delete',title:'Synthetic deletion test'},
-  'mediaLibrary/stage-media':{title:'Synthetic rehearsal video',name:'Synthetic rehearsal video',searchText:'synthetic rehearsal video',searchTerms:['synthetic','rehearsal','video'],durationSeconds:60,link:c.origin+'/video-backgrounds/Sky.mp4',mediaType:'video/mp4'},
-  'songLibrary/stage-song':{title:'Synthetic rehearsal song',searchText:'synthetic rehearsal song',searchTerms:['synthetic','rehearsal','song'],durationSeconds:45,source:'Synthetic staging fixture',link:c.origin+'/video-backgrounds/Sky.mp4'},
-  'lyricsLibrary/stage-lyrics':{title:'Synthetic rehearsal lyrics',content:'REHEARSAL ONLY\nTEST THE NEXT VERSE',searchText:'synthetic rehearsal lyrics',searchTerms:['synthetic','rehearsal','lyrics']}
+  ...libraryFixtures(c.origin)
 };
 const token=execFileSync('gcloud',['auth','print-access-token','--project',c.firebaseProject],{encoding:'utf8'}).trim();
 for(const [name,data] of Object.entries(docs)){

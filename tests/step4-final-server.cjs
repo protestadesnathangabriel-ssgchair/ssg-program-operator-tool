@@ -3,7 +3,7 @@ const {join}=require('node:path');
 const {mkdtempSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {buildSync}=require('esbuild');
-const {Miniflare}=require('miniflare');
+const {Miniflare,Response:LocalResponse}=require('miniflare');
 const WS=require('ws');
 const {initializeTestEnvironment}=require('@firebase/rules-unit-testing');
 const {doc,setDoc}=require('firebase/firestore');
@@ -14,7 +14,21 @@ const projectId='demo-ssg-step4';
 const directory=mkdtempSync(join(tmpdir(),'ssg-workerd-'));
 const scriptPath=join(directory,'worker.mjs');
 buildSync({entryPoints:['worker/index.mjs'],outfile:scriptPath,bundle:true,format:'esm',platform:'browser',external:['cloudflare:workers']});
-let runtime,base;
+let runtime,base,checkpointGate;
+async function relayToEmulator(request){
+  const url=new URL(request.url);
+  assert.equal(url.hostname,'127.0.0.1');
+  assert(['8187','9199'].includes(url.port));
+  if(checkpointGate&&url.pathname.endsWith(':commit')){
+    const gate=checkpointGate;
+    checkpointGate=null;
+    gate.arrival.resolve();
+    await gate.release.promise;
+  }
+  const response=await fetch(url,{method:request.method,headers:Object.fromEntries(request.headers),
+    ...(request.body?{body:await request.arrayBuffer()}:{})});
+  return new LocalResponse(response.body,{status:response.status,headers:Object.fromEntries(response.headers)});
+}
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const filePath=SSGLiveModel.fieldKey(['item','cue','notes']);
 let passed=0;
@@ -23,6 +37,7 @@ async function begin(){
   runtime=new Miniflare({modules:true,modulesRoot:directory,scriptPath,host:'127.0.0.1',compatibilityDate:'2025-09-01',
     bindings:{ENVIRONMENT:'local',FIREBASE_PROJECT:projectId,FIREBASE_WEB_API_KEY:'demo-api-key',AUTH_LEASE_MS:'3000',
       FRONTEND_ORIGIN:'http://127.0.0.1:8764'},
+    outboundService:relayToEmulator,
     durableObjects:{PROGRAMS:{className:'LiveProgram',useSQLite:true}},durableObjectsPersist:join(directory,'sqlite')});
   base=new URL(await runtime.ready);
 }
@@ -176,6 +191,30 @@ async function result(conn,batch){
       const close=new Promise(resolve=>conn.socket.once('close',resolve));
       conn.socket.send('x'.repeat(262145));
       assert.equal(await close,4009);
+    });
+    await check('a blocked Firestore checkpoint cannot stall live edits or reorder persistence',async()=>{
+      const peer=await stream(flow,editor.idToken);
+      const snapshot=(await peer.take()).state;
+      const gate={arrival:Promise.withResolvers(),release:Promise.withResolvers()};
+      checkpointGate=gate;
+      const first=action(flow,'checkpoint',editor.idToken);
+      try{
+        await Promise.race([gate.arrival.promise,sleep(2500).then(()=>{throw Error('Checkpoint commit did not arrive');})]);
+        const batch=builder(notes('LIVE WHILE FIRESTORE WAITS'),{generation:snapshot.generation});
+        const accepted=await Promise.race([result(peer,batch),sleep(1500).then(()=>{throw Error('Live operation waited on Firestore');})]);
+        assert.equal(accepted.committed,true);
+        const second=action(flow,'checkpoint',editor.idToken);
+        gate.release.resolve();
+        const [old,newer]=await Promise.all([first,second]);
+        assert.equal((await old.json())._liveCheckpoint.revision,0);
+        assert.equal((await newer.json())._liveCheckpoint.revision,1);
+        const latest=await fetch('http://127.0.0.1:8187/v1/projects/'+projectId+'/databases/(default)/documents/guides/'+flow,
+          {headers:{Authorization:'Bearer '+editor.idToken}});
+        assert.equal((await latest.json()).fields._liveCheckpoint.mapValue.fields.revision.integerValue,'1');
+      }finally{
+        gate.release.resolve();
+        peer.socket.close();
+      }
     });
     await check('role revocation blocks the existing socket at lease expiry and rejects admission',async()=>{
       conn=await stream(id,editor.idToken);

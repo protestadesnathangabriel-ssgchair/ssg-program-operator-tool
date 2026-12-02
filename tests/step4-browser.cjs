@@ -5,14 +5,16 @@ const {join}=require('node:path');
 const {performance}=require('node:perf_hooks');
 const {chromium}=require('playwright');
 const {initializeTestEnvironment}=require('@firebase/rules-unit-testing');
-const {doc,setDoc}=require('firebase/firestore');
+const {doc,setDoc,getDoc}=require('firebase/firestore');
 require('../live-model.js');
+const {libraryFixtures}=require('../staging/library-fixtures.mjs');
 const worker='http://127.0.0.1:8787/';
 
 const base='http://127.0.0.1:8764/';
 const fixtureId=crypto.randomUUID().slice(0,8);
 const passphrase='Synthetic-emulator-password-4';
 const program='sequence-'+fixtureId, flow='flow-'+fixtureId;
+const libraryFlow='library-flow-'+fixtureId, librarySequence='library-sequence-'+fixtureId;
 const output=process.env.SSG_STEP4_OUTPUT||'/tmp/ssg-step4-evidence';
 mkdirSync(output,{recursive:true});
 const sdk={};
@@ -51,13 +53,21 @@ const caseRun=async(name,run)=>{
   const flowRecord={id:flow,title:'Guide Engine Test',formalStart:'9:00 AM',type:'PROGRAM_FLOW',sections:[],
     standaloneItems:[{id:'opening',number:'1',title:'Opening cue',trt:'1:00'},{id:'end',number:'2',title:'Closing cue',trt:'1:00'}]};
   const sequenceRecord={id:program,title:'Engine Test',type:'PROGRAM_SEQUENCE',sections:[{id:'takes',items:
-    Array.from({length:22},(_,i)=>({id:'take-'+i,number:String(i),title:'CUE '+i,notes:'ORIGINAL '+i}))}]};
+    Array.from({length:72},(_,i)=>({id:'take-'+i,number:String(i),title:'CUE '+i,notes:'ORIGINAL '+i+(i>=22?'\n'+('TECH CUE / CAMERA READY / STANDBY NEXT INPUT\n').repeat(22):'')}))}]};
   await env.withSecurityRulesDisabled(async context=>{
     const db=context.firestore();
     for(const account of [alice,bob,carol])await setDoc(doc(db,'users',account.uid),{role:'officer'});
     for(const record of [flowRecord,sequenceRecord])await setDoc(doc(db,'guides',record.id),record);
   });
-  const contexts=[];
+  if(process.env.SSG_STEP4_LIBRARY)await env.withSecurityRulesDisabled(async context=>{
+    const db=context.firestore();
+    for(const [path,record] of Object.entries(libraryFixtures(base.slice(0,-1))))await setDoc(doc(db,path),record);
+    await setDoc(doc(db,'guides',libraryFlow),{...flowRecord,id:libraryFlow,
+      standaloneItems:flowRecord.standaloneItems.map(item=>({...item,_manualTrt:false}))});
+    await setDoc(doc(db,'guides',librarySequence),{...sequenceRecord,id:librarySequence,
+      sections:[{id:'takes',items:sequenceRecord.sections[0].items.slice(0,2)}]});
+  });
+  const contexts=[],stopObservers=[];
   async function open(account,url,clockSkew=0){
     const context=await browser.newContext({viewport:{width:1280,height:800}});
     contexts.push(context);
@@ -74,6 +84,7 @@ const caseRun=async(name,run)=>{
       return route.fulfill({status:200,body:''});
     });
     const page=await context.newPage();
+    page.setDefaultTimeout(18000);
     page.on('pageerror',error=>console.error('Browser error',error.stack?.split('\n').slice(0,5).join('\n')||error.message));
     page.on('console',message=>{if(message.text().startsWith('Live write rejected:'))console.error(message.text());});
     await page.goto(base);
@@ -103,6 +114,7 @@ const caseRun=async(name,run)=>{
   const b=await open(bob,promptUrl(program));
   const c=await open(carol,editorUrl(program));
   try{
+    if(!process.env.SSG_STEP4_LIBRARY_ONLY){
     await caseRun('Independent accounts and unsaved sequence text',async()=>{
       await waiting(editorStatus(a),'Live');
       await waiting(editorStatus(c),'Live');
@@ -127,6 +139,7 @@ const caseRun=async(name,run)=>{
       await screenshot(a,'sequence-officer-editor');
       await screenshot(b,'sequence-remote-prompter');
       await notes(a).fill('revised line');
+      await waiting(a.locator('#sequencePreviewBody'),'REVISED LINE');
       await waiting(programText(b),'REVISED LINE');
       await notes(a).fill('');
       await b.waitForFunction(()=>!document.querySelector('#displayZoomContent').textContent.includes('REVISED LINE'));
@@ -238,22 +251,76 @@ const caseRun=async(name,run)=>{
       await screenshot(onsite,'onsite-remote-guide');
       await Promise.all([guideEditor.close(),guidePrompt.close(),onsite.close()]);
     });
+    if(process.env.SSG_STEP4_LIBRARY)await caseRun('Incoming edits preserve active IME composition',async()=>{
+      await notes(a,10).evaluate(node=>{
+        window.composingTake=node;
+        node.focus();
+        node.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+        node.value='composed input';
+        node.setSelectionRange(4,4);
+        node.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));
+      });
+      await title(c,11).fill('REMOTE DURING IME');
+      await waiting(programText(b),'REMOTE DURING IME');
+      assert.equal(await notes(a,10).evaluate(node=>node===window.composingTake&&node.selectionStart===4),true);
+      await notes(a,10).evaluate(node=>node.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+      await waiting(programText(b),'COMPOSED INPUT');
+      assert.equal(await notes(a,10).inputValue(),'COMPOSED INPUT');
+      await a.waitForFunction(()=>document.querySelectorAll('.seq-title')[11].value==='REMOTE DURING IME');
+    });
     await caseRun('Checkpoint response race and program switching with pending edits',async()=>{
+      const readPermanent=async()=>{
+        let record;
+        await env.withSecurityRulesDisabled(async context=>{
+          record=(await getDoc(doc(context.firestore(),'guides',program))).data();
+        });
+        return record;
+      };
       await a.evaluate(()=>{
         const checkpoint=SSGFirebase.live.checkpoint;
+        window.checkpointResponses=[];
         SSGFirebase.live.checkpoint=async(...args)=>{
           const saved=await checkpoint(...args);
-          window.checkpointCommitted=true;
-          await new Promise(resolve=>{window.releaseCheckpoint=resolve;});
+          if(window.checkpointResponses.length<2)
+            await new Promise(resolve=>window.checkpointResponses.push({revision:saved._liveCheckpoint.revision,resolve}));
           return saved;
         };
       });
-      await a.getByRole('button',{name:'Save Sequence',exact:true}).click();
-      await a.waitForFunction(()=>window.checkpointCommitted===true);
+      const save=a.getByRole('button',{name:'Save Sequence',exact:true});
+      await save.click();
+      await a.waitForFunction(()=>window.checkpointResponses.length===1);
+      const old=await readPermanent();
       await notes(a,7).fill('TYPED AFTER CHECKPOINT');
+      await title(c,9).fill('OFFICER CONCURRENT TITLE');
       await waiting(programText(b),'TYPED AFTER CHECKPOINT');
-      await a.evaluate(()=>window.releaseCheckpoint());
+      await waiting(programText(b),'OFFICER CONCURRENT TITLE');
+      await Promise.all([save.click(),c.getByRole('button',{name:'Save Sequence',exact:true}).click()]);
+      await a.waitForFunction(()=>window.checkpointResponses.length===2);
+      const newer=await readPermanent();
+      assert.equal(old._liveCheckpoint.generation,newer._liveCheckpoint.generation);
+      assert(newer._liveCheckpoint.revision>old._liveCheckpoint.revision);
+      assert.equal(newer.sections[0].items[7].notes,'TYPED AFTER CHECKPOINT');
+      assert.equal(newer.sections[0].items[9].title,'OFFICER CONCURRENT TITLE');
+      await a.evaluate(()=>window.checkpointResponses[1].resolve());
+      await waiting(a.locator('#guideSaveStatus'),'Saved');
+      await offline(a);
+      await online(a);
+      await waiting(editorStatus(a),'Live');
+      await a.evaluate(()=>window.checkpointResponses[0].resolve());
       assert.equal(await notes(a,7).inputValue(),'TYPED AFTER CHECKPOINT');
+      assert.equal(await a.evaluate(id=>state.guides.find(g=>g.id===id)._liveCheckpoint.revision,program),newer._liveCheckpoint.revision);
+      assert.equal((await readPermanent())._liveCheckpoint.revision,newer._liveCheckpoint.revision);
+      await a.evaluate(()=>{
+        const checkpoint=SSGFirebase.live.checkpoint;
+        SSGFirebase.live.checkpoint=async(...args)=>{
+          SSGFirebase.live.checkpoint=checkpoint;
+          throw Error('Synthetic interrupted checkpoint');
+        };
+      });
+      await save.click();
+      await waiting(a.locator('#guideSaveStatus'),'Save failed');
+      await save.click();
+      await waiting(a.locator('#guideSaveStatus'),'Saved');
       await notes(a,8).fill('SEQUENCE BEFORE SWITCH');
       await a.evaluate(id=>editGuide(id),flow);
       await a.locator('#gTitle').waitFor();
@@ -263,7 +330,97 @@ const caseRun=async(name,run)=>{
       await waiting(editorStatus(a),'Live');
       assert.equal(await notes(a,8).inputValue(),'SEQUENCE BEFORE SWITCH');
     });
+    }
+    if(process.env.SSG_STEP4_LIBRARY){
+      await caseRun('Real Firestore library search and authenticated Guide and Sequence TRT',async()=>{
+        const library=await open(alice,base);
+        await library.locator('#savedGuideList').waitFor();
+        await library.evaluate(()=>showPage('libraries'));
+        const form=library.locator('.library-search');
+        for(const [method,query,expected] of [
+          ['searchMcgiMedia','café video','Synthetic Café Video'],
+          ['searchMcgiMedia','legacy film','Synthetic Legacy Film'],
+          ['searchMcgiSongs','harmony song','Synthetic Harmony Song'],
+          ['searchMcgiLyrics','harmony lyrics','Synthetic Harmony Lyrics']
+        ]){
+          await form.locator('select').selectOption(method);
+          await form.locator('input').fill(query);
+          await form.getByRole('button',{name:'Search',exact:true}).click();
+          await waiting(form.locator('.library-results'),expected);
+          if(query==='legacy film')assert.match(await form.locator('.library-results a').getAttribute('href'),/Sky\.mp4$/);
+        }
+        await library.evaluate(id=>editGuide(id),libraryFlow);
+        await waiting(editorStatus(library),'Live');
+        const guideCard=library.locator('.item-card').first();
+        await guideCard.locator('.item-song-search').fill('harmony song');
+        await guideCard.getByText('Synthetic Harmony Song',{exact:true}).click();
+        await library.waitForFunction(()=>document.querySelector('.item-trt-input').value==='0:45'||document.querySelector('.item-trt-input').value==='00:45');
+        assert.match(await guideCard.locator('.item-link').inputValue(),/Sky\.mp4$/);
+        assert.match(await library.locator('.item-card').nth(1).locator('.item-start').inputValue(),/9:00:45/);
+        await library.evaluate(id=>editGuide(id),librarySequence);
+        await waiting(editorStatus(library),'Live');
+        const first=library.locator('.sequence-item').first();
+        await library.locator('#sStart').fill('9:00 AM');
+        await first.locator('summary').click();
+        await first.locator('.seq-media').fill('café video');
+        await first.getByText('Synthetic Café Video',{exact:true}).click();
+        assert.match(await first.locator('.item-trt-input').inputValue(),/^0?1:02$/);
+        assert.match(await library.locator('.sequence-item').nth(1).locator('.seq-time').inputValue(),/9:01:02/);
+        await first.locator('.item-trt-input').fill('2:00');
+        await first.locator('.seq-media').fill('harmony song');
+        await first.getByText('Synthetic Harmony Song',{exact:true}).click();
+        assert.equal(await first.locator('.item-trt-input').inputValue(),'2:00');
+        await first.locator('.item-trt-input').fill('');
+        await first.locator('.seq-media').fill('legacy film');
+        await first.getByText('Synthetic Legacy Film',{exact:true}).click();
+        await library.waitForFunction(()=>/\d+:\d{2}/.test(document.querySelector('.sequence-item .item-trt-input').value));
+        await library.close();
+      });
+      await caseRun('Real Firestore lyrics retrieval, lineup reload, text and video previews',async()=>{
+        const lyrics=await open(alice,base);
+        const scriptErrors=[];
+        lyrics.on('pageerror',error=>scriptErrors.push(error.message));
+        await lyrics.locator('#savedGuideList').waitFor();
+        await lyrics.evaluate(()=>{showPage('lyrics');openLyricSearch(0);});
+        await lyrics.locator('#lyricSearchInput').fill('harmony lyrics');
+        await lyrics.locator('#lyricSearchInput').press('Enter');
+        await lyrics.locator('#lyricResults').getByText('Synthetic Harmony Lyrics',{exact:true}).click();
+        await waiting(lyrics.locator('#lyricPreviewScreen'),'FOLLOW THE NEXT LINE');
+        assert.match(await lyrics.locator('#lyricPreviewScreen').innerText(),/REHEARSAL VERSE 37/);
+        lyrics.once('dialog',dialog=>dialog.accept('Correction '+fixtureId));
+        await lyrics.evaluate(()=>saveCurrentLyricLineup());
+        await waiting(lyrics.locator('#toast'),'Lineup saved');
+        await lyrics.locator('.lyric-block-editor').first().fill('LOCAL EDIT AFTER SAVING');
+        lyrics.once('dialog',dialog=>dialog.accept(String(dialog.message().split('\n').filter(line=>/^\d+\. Correction /.test(line)).find(line=>line.endsWith(fixtureId)).split('.')[0])));
+        await lyrics.evaluate(()=>loadSavedLyricLineup());
+        await waiting(lyrics.locator('#lyricPreviewScreen'),'FOLLOW THE NEXT LINE');
+        const textPopup=lyrics.waitForEvent('popup');
+        await lyrics.getByRole('button',{name:'Send to Prompter',exact:true}).click();
+        const text=await textPopup;
+        await waiting(text.locator('body'),'A NEW DAY BEGINS');
+        await text.close();
+        await lyrics.setViewportSize({width:390,height:844});
+        await lyrics.evaluate(()=>{setLyricMode('video');openVideoLyricsSearch();});
+        await lyrics.locator('#videoLyricSearchInput').fill('harmony lyrics');
+        await lyrics.locator('#videoLyricSearchInput').press('Enter');
+        await lyrics.locator('#videoLyricResults').getByText('Synthetic Harmony Lyrics',{exact:true}).click();
+        await lyrics.waitForFunction(()=>videoLyrics.cues.length>30);
+        await lyrics.evaluate(()=>chooseVideoLyricTemplate(5));
+        await lyrics.waitForFunction(()=>document.querySelector('#videoLyricsPreviewVideo').readyState>=1);
+        await waiting(lyrics.locator('#videoLyricsTemplateStatus'),'Sky');
+        const videoPopup=lyrics.waitForEvent('popup');
+        await lyrics.getByRole('button',{name:'Open Video Lyrics Prompter'}).click();
+        const video=await videoPopup;
+        await video.locator('#videoLyricDisplayText').waitFor();
+        await video.waitForFunction(()=>[...document.querySelectorAll('video')].some(el=>el.readyState>=1));
+        await video.close();
+        assert.deepEqual(scriptErrors,[]);
+        await lyrics.close();
+      });
+    }
+    if(process.env.SSG_STEP4_LIBRARY_ONLY)return;
     const eventSeconds=Number(process.env.SSG_STEP4_EVENT_SECONDS||0);
+    const sustained=process.env.SSG_STEP4_CONTINUOUS==='1';
     await caseRun(eventSeconds?'Representative event workload':process.env.SSG_STEP4_QUICK?'Quick remote latency sample':'Sustained editing for 60 seconds with remote latency measurements',async()=>{
       const repetitions=eventSeconds?eventSeconds*10:process.env.SSG_STEP4_QUICK?24:660;
       const duration=eventSeconds?eventSeconds*1000:process.env.SSG_STEP4_QUICK?2500:61000;
@@ -275,40 +432,55 @@ const caseRun=async(name,run)=>{
       }
       const listeners=[];
       const listenersReady=[];
-      const observers=eventSeconds?2:process.env.SSG_STEP4_QUICK?0:17;
+      const observers=process.env.SSG_STEP4_QUICK?0:17;
       for(let index=0;index<observers;index++){
         const reading={deliveries:0,revision:0,callbacks:0,initialDocs:0,bytes:0};
         let ready,reject;
         listenersReady.push(new Promise((resolve,fail)=>{ready=resolve;reject=fail;}));
-        const ws=new WebSocket('ws://127.0.0.1:8787/programs/'+program+'/socket',['ssg-live-v1',bob.token]);
-        ws.addEventListener('error',()=>reject(Error('Observer socket rejected')));
-        ws.addEventListener('message',event=>{
-          const message=JSON.parse(event.data);
-          reading.callbacks++;
-          reading.bytes+=Buffer.byteLength(event.data);
-          if(message.type==='snapshot'){
-            reading.revision=message.state.revision;
-            reading.notes=message.state.fields[field]?.value;
-            reading.initialDocs++;
-            ready();
-          }else if(message.type==='delta'){
-            assert.equal(message.revision,reading.revision+1);
-            reading.revision=message.revision;
-            if(message.fields?.[field])reading.notes=message.fields[field].value;
-            reading.deliveries++;
-          }
-        });
-        reading.close=()=>ws.close();
+        let ws, stopped=false, renewal;
+        const connect=()=>{
+          if(stopped)return;
+          const socket=ws=new WebSocket('ws://127.0.0.1:8787/programs/'+program+'/socket',['ssg-live-v1',bob.token]);
+          socket.addEventListener('error',()=>reject(Error('Observer socket rejected')));
+          socket.addEventListener('message',event=>{
+            if(ws!==socket)return;
+            const message=JSON.parse(event.data);
+            reading.callbacks++;
+            reading.bytes+=Buffer.byteLength(event.data);
+            if(message.type==='snapshot'){
+              assert(message.state.revision>=reading.revision);
+              reading.revision=message.state.revision;
+              clearTimeout(renewal);
+              renewal=setTimeout(()=>{
+                connect();
+                socket.close();
+              },Math.max(1000,(message.leaseRemaining||290000)-15000));
+              reading.notes=message.state.fields[field]?.value;
+              reading.initialDocs++;
+              ready();
+            }else if(message.type==='delta'){
+              assert.equal(message.revision,reading.revision+1);
+              reading.revision=message.revision;
+              if(message.fields?.[field])reading.notes=message.fields[field].value;
+              reading.deliveries++;
+            }
+          });
+          socket.addEventListener('close',()=>{if(ws!==socket)return;clearTimeout(renewal);if(!stopped)connect();});
+        };
+        reading.close=()=>{stopped=true;clearTimeout(renewal);ws?.close();};
+        stopObservers.push(reading.close);
+        connect();
         listeners.push(reading);
       }
       await Promise.race([Promise.all(listenersReady),sleep(12000).then(()=>assert(listeners.every(entry=>entry.revision>0),'Simulated readers did not connect'))]);
       const beforeStats=await stats();
       const initial=performance.now(), sample=[];
+      const retryBaseline=await a.evaluate(()=>liveEditors.get(state.guide.id).connection.retries());
       const sampledEvery=eventSeconds?80:process.env.SSG_STEP4_QUICK?6:15;
       let totalInputs=0;
       const finalValue='STRESS '+(repetitions-1);
       for(let i=0;i<repetitions;i++){
-        if(eventSeconds&&i%40>=10&&i!==repetitions-1){
+        if(eventSeconds&&!sustained&&i%40>=10&&i!==repetitions-1){
           await sleep(Math.max(0,initial+duration*(i+1)/repetitions-performance.now()));
           continue;
         }
@@ -325,22 +497,27 @@ const caseRun=async(name,run)=>{
         await sleep(Math.max(0,initial+duration*(i+1)/repetitions-performance.now()));
       }
       await Promise.all(sample);
-      await waiting(programText(b),finalValue);
+      await b.waitForFunction(final=>[...document.querySelectorAll('[data-item-id="take-6"] .sequence-display-detail')].some(el=>el.textContent===final),finalValue);
       await waiting(editorStatus(a),'Live');
       await c.waitForFunction(final=>document.querySelectorAll('.seq-unified-input')[6]?.value===final,finalValue);
       assert(metrics.latencyMs.length>=sample.length*.90);
-      const state=await stats();
+      let state=await stats();
+      const until=performance.now()+12000;
+      while(listeners.some(entry=>entry.revision!==state.revision||entry.notes!==finalValue)&&performance.now()<until){
+        await sleep(250);
+        state=await stats();
+      }
+      const outOfSync=listeners.filter(entry=>entry.revision!==state.revision||entry.notes!==finalValue);
+      assert.equal(outOfSync.length,0,'Observer revisions '+outOfSync.map(entry=>entry.revision).join(',')+' versus canonical '+state.revision);
       metrics.runtime=Object.fromEntries(['sqliteReads','sqliteWrites','accepted','received','sent','deltaBytes','checkpoints','sockets'].map(key=>[key,state[key]-beforeStats[key]]));
       metrics.snapshotBytes=state.snapshotBytes;
+      metrics.retries=await a.evaluate(()=>liveEditors.get(state.guide.id).connection.retries())-retryBaseline;
       metrics.revision=state.revision;
       metrics.stressRevisions=state.revision-beforeStats.revision;
       metrics.editorInputs=totalInputs;
       metrics.inputDutyCycle=totalInputs/repetitions;
       metrics.intendedInputIntervalMs=Math.round(duration/repetitions);
       metrics.durationMs=Math.round(performance.now()-initial);
-      const until=performance.now()+8000;
-      while(listeners.some(entry=>entry.revision!==state.revision)&&performance.now()<until)await sleep(100);
-      assert(listeners.every(entry=>entry.revision===state.revision&&entry.notes===finalValue));
       metrics.concurrentClients=3+listeners.length;
       metrics.observerDeltaMessages=listeners.reduce((sum,entry)=>sum+entry.deliveries,0);
       metrics.observerCallbacks=listeners.reduce((sum,entry)=>sum+entry.callbacks,0);
@@ -349,6 +526,7 @@ const caseRun=async(name,run)=>{
       for(const entry of listeners)entry.close();
     });
   }finally{
+    for(const stop of stopObservers)stop();
     if(metrics.failed.length){
       for(const [key,page] of Object.entries({a,b,c})){
         const debug=await page.evaluate(()=>({status:document.querySelector('#guideLiveStatus,#displaySyncStatus')?.textContent,
