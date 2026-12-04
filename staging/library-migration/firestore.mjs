@@ -78,7 +78,7 @@ export function firestore(project, role, {local=false,quota,delay=250}={}) {
       quota.read(1);
       return request('/'+validateKey(key).map(encodeURIComponent).join('/'));
     },
-    async *list(collection,size) {
+    async *list(collection,size,{includeFields=false}={}) {
       if(!collections.includes(collection))throw Error('Invalid collection');
       let cursor;
       for(;;) {
@@ -95,7 +95,7 @@ export function firestore(project, role, {local=false,quota,delay=250}={}) {
           if(!doc.name.startsWith(prefix+'/'+collection+'/'))throw Error('Unexpected document returned from query');
           const key=doc.name.slice(prefix.length+1);
           validateKey(key);
-          yield {key,hash:fingerprint(doc)};
+          yield {key,hash:fingerprint(doc),...(includeFields?{fields:doc.fields||{}}:{})};
         }
         if(docs.length<limit)return;
         const next=docs.at(-1).name;
