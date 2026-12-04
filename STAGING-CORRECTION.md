@@ -98,6 +98,8 @@ Fixture provisioning creates versioned IDs `stage-media-v2`, `stage-legacy-video
 
 ## Library migration procedure for a later authorized Step 6
 
+The standalone tooling and Cloud Shell instructions are in [LIBRARY-MIGRATION.md](LIBRARY-MIGRATION.md).
+
 This procedure is preparation only. Use a separately approved administrator and two explicit project IDs. Inventory `mediaLibrary`, `songLibrary`, and `lyricsLibrary` with paginated read-only queries. Preserve each document ID and its original Firestore typed fields, including `searchTerms`, `searchText`, links, MIME types, durations, lyrics, version, dates, and source metadata. Compare counts and sample source link permissions in a private manifest. Exclude user, role, lineup, and program collections. Confirm rights to each media link and keep original access permissions.
 
 Run a dry comparison against the destination without writing. Create new documents only through an existence precondition and review all ID collisions. Apply reviewed field repairs only with a document update-time precondition and a backup of the destination record. Keep compatibility aliases and existing indexed terms. Validate destination category counts, access, search, duration, and lyrics by exact ID before switching any client. Use small rate-limited batches within the free quotas and retain the manifest so an authorized operator can roll back only changes from that migration. No exports, imports, or production credentials were used for this correction.
