@@ -2,6 +2,8 @@
 
 The owner-supplied Firestore inventory has zero production `mediaLibrary` documents and three staging fixtures. The separate source song and lyrics inventories contain 16,318 and 779 documents. Those records and their private dry-run plan were not read or changed. The owner found nine root subfolders and MP4 files in the original Drive, based on a previously authorized inspection. The recursive count remains unknown. Copying the Firestore libraries cannot restore a catalog that is absent from Firestore. This tool builds the missing catalog from Drive metadata. The deployed picker, search, TRT, lyrics, and synchronization code are unchanged.
 
+For native browser authorization without a Desktop OAuth client or remote bootstrap, use the [Google Apps Script workflow](MCGI-APPS-SCRIPT.md). The direct Node.js scan below is optional when the operator already has working approved Drive metadata credentials.
+
 ## Exact Cloud Shell workflow
 
 Start from the reviewed development commit in Chrome → Google Cloud Console → Cloud Shell. Use an approved Google account and a Desktop OAuth client ID file stored outside the checkout. The owner's selected free Google Cloud project must have Drive API enabled and permit the account through the consent configuration. Use the authorized account that can list the designated MCGI root. Avoid registering a public frontend credential. No downloaded secrets or metadata belong in Git.
