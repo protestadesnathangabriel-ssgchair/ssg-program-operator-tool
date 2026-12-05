@@ -2260,7 +2260,7 @@ function getStoredAuth(){
   }
   const mediaDurationCache=new Map(), mediaDurationRequests=new Map();
 
-  function autoFillVideoTrt(card,fileId,url,mimeType,knownDuration){
+  function autoFillVideoTrt(card,fileId,url,mimeType,knownDuration,linkSelector){
     const program=state.guide?.id, item=card.dataset.itemId;
     const key=JSON.stringify([program,item]);
     const request=Symbol();
@@ -2268,7 +2268,8 @@ function getStoredAuth(){
     const currentCard=()=>{
       if(mediaDurationRequests.get(key)!==request||!editorVisible(program))return null;
       const current=card.isConnected?card:$('page-editor').querySelector('[data-item-id="'+CSS.escape(item)+'"]');
-      return current?.dataset.mediaUrl===(url||'')?current:null;
+      const selected=linkSelector?current?.querySelector(linkSelector)?.value.trim():current?.dataset.mediaUrl;
+      return selected===(url||'')?current:null;
     };
     const setStatus=message=>{
       const status=currentCard()?.querySelector('.media-duration-status');
@@ -2708,6 +2709,12 @@ function getStoredAuth(){
       if(e.type==='input'&&target.matches('.item-song-search,.seq-media'))return;
       if(e.type==='compositionend')composingEditorInput=null;
       try{
+        if(e.type==='change'&&target.matches('.item-link,.seq-link')&&target.value.trim()){
+          const card=target.closest('.item-card,.sequence-item');
+          const url=target.value.trim();
+          if(card&&card.dataset.mediaUrl!==url)
+            autoFillVideoTrt(card,'',url,'',undefined,target.matches('.seq-link')?'.seq-link':'.item-link');
+        }
         if(String(state.guide.type||'PROGRAM_FLOW').toUpperCase()==='PROGRAM_SEQUENCE'){
           if(target.matches('#sTitle,#sVenue,#sCall,#sStart,#sBgm,.seq-host-name,.seq-number,.seq-time,.seq-title,.seq-media,.seq-unified-input')){
             const old=target.value, next=sequenceCaps(old);

@@ -62,7 +62,8 @@
     const terms=normTerms(query);
     if(!terms.length) return [];
     const legacy=query.normalize('NFKD').replace(/[^\p{L}\p{N}\s'-]/gu,' ').split(/\s+/).find(term=>term.length>1);
-    const candidates=[...new Set([terms[0],legacy].filter(Boolean))];
+    const literal=query.normalize('NFC').replace(/[^\p{L}\p{M}\p{N}\s'-]/gu,' ').split(/\s+/).find(term=>term.length>1);
+    const candidates=[...new Set([terms[0],legacy,literal].filter(Boolean))];
     const ref=db.collection(collection);
     const snap=await (candidates.length===1?ref.where('searchTerms','array-contains',candidates[0]):
       ref.where('searchTerms','array-contains-any',candidates)).limit(limit).get();
@@ -178,6 +179,14 @@
       }
     }
     return null;
+  }
+  async function searchSongs(query){
+    const rows=await searchByTerms('songLibrary',query,['title','name','link','url']);
+    return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||r.url||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||'',mediaType:r.mediaType||r.mimeType||'',durationSeconds:libraryDuration(r)}));
+  }
+  async function searchMedia(query){
+    const rows=await searchByTerms('mediaLibrary',query,['name','title','folder','mimeType','mediaType'],100);
+    return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||r.mediaType||'',url:r.url||r.link||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:libraryDuration(r)}));
   }
   async function apiCall(method,args){
     const publicMethods=['getBootstrap','getGuides','getGuide','submitOfficerRequest','warmupLibraries'];
@@ -296,19 +305,16 @@
       case 'getCPFCTemplate': return getCPFCTemplate();
       case 'searchProgramAssets': {
         const results=await Promise.allSettled([
-          apiCall('searchMcgiMedia',a),
-          apiCall('searchMcgiSongs',a)
+          searchMedia(a[0]),
+          searchSongs(a[0])
         ]);
         if(results.every(result=>result.status==='rejected'))throw results[0].reason;
         const [media,songs]=results.map(result=>result.status==='fulfilled'?result.value:[]);
         return [...media,...songs.map(song=>({...song,name:song.title,url:song.link,mimeType:song.mediaType,folder:song.source}))];
       }
-      case 'searchMcgiSongs': {
-        const rows=await searchByTerms('songLibrary',a[0],['title','name','link','url']);
-        return rows.map(r=>({id:r.id,title:r.title||r.name||'',link:r.link||r.url||'',source:r.source||'MCGI SONG DATABASE',sheet:r.sourceSheet||'',mediaType:r.mediaType||r.mimeType||'',durationSeconds:libraryDuration(r)}));
-      }
+      case 'searchMcgiSongs': return searchSongs(a[0]);
       case 'searchMcgiLyrics': {
-        const rows=await searchByTerms('lyricsLibrary',a[0],['title','content','version','searchText']);
+        const rows=await searchByTerms('lyricsLibrary',a[0],['title','name','content','version']);
         const q=String(a[0]||'').toLowerCase();
         return rows.map(r=>{const content=String(r.content||''),at=content.toLowerCase().indexOf(q);let snippet=content.replace(/\s+/g,' ').trim();if(at>=0)snippet=content.substring(Math.max(0,at-70),Math.min(content.length,at+q.length+120)).replace(/\s+/g,' ').trim();else snippet=snippet.slice(0,190);return {id:r.id,name:r.title||r.name||'',path:'MCGI Lyrics Database',url:'',modified:r.modified||'',tags:r.version||'',snippet,content,fileType:'DATABASE'};});
       }
@@ -317,10 +323,7 @@
         if(!s.exists) throw err('Lyric not found in the imported Firestore library.');
         const r=s.data(); return {success:true,id:s.id,name:r.title||r.name||'',version:r.version||'',path:'MCGI Lyrics Database',url:'',modified:r.modified||'',tags:r.version||'',content:r.content||''};
       }
-      case 'searchMcgiMedia': {
-        const rows=await searchByTerms('mediaLibrary',a[0],['name','title','folder','mimeType','mediaType'],100);
-        return rows.slice(0,30).map(r=>({id:r.id,name:r.name||r.title||'',mimeType:r.mimeType||r.mediaType||'',url:r.url||r.link||'',modified:r.modified||'',folder:r.folder||'',durationSeconds:libraryDuration(r)}));
-      }
+      case 'searchMcgiMedia': return searchMedia(a[0]);
       case 'getMcgiMediaDuration': return {success:false,durationSeconds:null,message:'Automatic Google Drive video-duration lookup is not available in the GitHub Pages + Spark configuration. Enter duration manually or use the media link.'};
       case 'warmupLibraries': return {success:true,message:'Firestore libraries are ready.'};
       case 'refreshMcgiLyricsLibrary':

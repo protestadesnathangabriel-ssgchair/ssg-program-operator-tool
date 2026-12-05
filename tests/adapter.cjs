@@ -12,17 +12,19 @@ const backend = new Map([
   ['songLibrary/song-1',{title:'Synthetic song',durationSeconds:0,trtSeconds:72}]
 ]);
 const doc = (key, id) => ({id,exists:backend.has(key),data:()=>structuredClone(backend.get(key))});
+let roleReads=0,searchQueries=0;
 const database = {collection(name) {
   const prefix = name+'/';
   return {
     doc(id){
       const key=prefix+id;
       return {
-        get:async()=>doc(key,id),
+        get:async()=>{if(name==='users')roleReads++;return doc(key,id);},
         set:async record=>backend.set(key,structuredClone(record))
       };
     },
     where(_field,_operator,term){
+      searchQueries++;
       return {limit:()=>({get:async()=>({docs:[...backend.keys()].filter(key=>key.startsWith(prefix)).map(key=>doc(key,key.slice(prefix.length))).filter(row=>JSON.stringify(row.data()).toLowerCase().includes(term))})})};
     }
   };
@@ -57,7 +59,10 @@ const call = (method,args) => new Promise((resolve,reject)=>window.google.script
     assert.equal(persisted.sections[0].items[0].color,'#19245e');
     assert.equal(persisted.standaloneItems[0]._manualStart,true);
   }
+  const beforeReads=roleReads, beforeQueries=searchQueries;
   const assets=await call('searchProgramAssets',['synthetic']);
+  assert.equal(roleReads-beforeReads,1);
+  assert.equal(searchQueries-beforeQueries,2);
   assert.equal(assets.find(asset=>asset.id==='media-1').durationSeconds,95);
   assert.equal(assets.find(asset=>asset.id==='song-1').durationSeconds,72);
   backend.set('users/'+uid,{role:'viewer'});

@@ -62,12 +62,17 @@ const caseRun=async(name,run)=>{
   if(process.env.SSG_STEP4_LIBRARY)await env.withSecurityRulesDisabled(async context=>{
     const db=context.firestore();
     for(const [path,record] of Object.entries(libraryFixtures(base.slice(0,-1))))await setDoc(doc(db,path),record);
+    await setDoc(doc(db,'songLibrary','legacy-'+fixtureId),{name:'Café Legacy Song',
+      searchTerms:['café','legacy'],url:base+'video-backgrounds/Sky.mp4',mimeType:'video/mp4',trt:'1:35'});
+    await setDoc(doc(db,'lyricsLibrary','legacy-'+fixtureId),{name:'Piñata Legacy Lyrics',
+      searchTerms:['piñata','legacy'],content:'SYNTHETIC LEGACY VERSE',version:'Legacy test'});
     await setDoc(doc(db,'guides',libraryFlow),{...flowRecord,id:libraryFlow,
       standaloneItems:flowRecord.standaloneItems.map(item=>({...item,_manualTrt:false}))});
     await setDoc(doc(db,'guides',librarySequence),{...sequenceRecord,id:librarySequence,
       sections:[{id:'takes',items:sequenceRecord.sections[0].items.slice(0,2)}]});
   });
   const contexts=[],stopObservers=[];
+  metrics.browserHttp={firestore:0,auth:0,worker:0};
   async function open(account,url,clockSkew=0){
     const context=await browser.newContext({viewport:{width:1280,height:800}});
     contexts.push(context);
@@ -78,7 +83,11 @@ const caseRun=async(name,run)=>{
     },clockSkew);
     await context.route('**/*',route=>{
       const url=new URL(route.request().url());
-      if(url.hostname==='127.0.0.1'&&['8764','8187','9199','8787'].includes(url.port))return route.continue();
+      if(url.hostname==='127.0.0.1'&&['8764','8187','9199','8787'].includes(url.port)){
+        const service={'8187':'firestore','9199':'auth','8787':'worker'}[url.port];
+        if(service)metrics.browserHttp[service]++;
+        return route.continue();
+      }
       const name=url.pathname.split('/').at(-1);
       if(url.hostname==='www.gstatic.com'&&sdk[name])return route.fulfill({contentType:'application/javascript',body:sdk[name]});
       return route.fulfill({status:200,body:''});
@@ -341,6 +350,8 @@ const caseRun=async(name,run)=>{
           ['searchMcgiMedia','café video','Synthetic Café Video'],
           ['searchMcgiMedia','legacy film','Synthetic Legacy Film'],
           ['searchMcgiSongs','harmony song','Synthetic Harmony Song'],
+          ['searchMcgiSongs','café legacy','Café Legacy Song'],
+          ['searchMcgiLyrics','piñata legacy','Piñata Legacy Lyrics'],
           ['searchMcgiLyrics','harmony lyrics','Synthetic Harmony Lyrics']
         ]){
           await form.locator('select').selectOption(method);
@@ -374,6 +385,22 @@ const caseRun=async(name,run)=>{
         await first.locator('.seq-media').fill('legacy film');
         await first.getByText('Synthetic Legacy Film',{exact:true}).click();
         await library.waitForFunction(()=>/\d+:\d{2}/.test(document.querySelector('.sequence-item .item-trt-input').value));
+        await first.locator('.item-trt-input').fill('');
+        await first.locator('.seq-link').fill(base+'video-backgrounds/Sky.mp4?manual-sequence');
+        await first.locator('.seq-link').press('Tab');
+        await library.waitForFunction(()=>/\d+:\d{2}/.test(document.querySelector('.sequence-item .item-trt-input').value));
+        await first.locator('.item-trt-input').fill('3:00');
+        await first.locator('.seq-link').fill(base+'video-backgrounds/Sky.mp4?manual-override');
+        await first.locator('.seq-link').press('Tab');
+        assert.equal(await first.locator('.item-trt-input').inputValue(),'3:00');
+        await library.evaluate(id=>editGuide(id),libraryFlow);
+        await waiting(editorStatus(library),'Live');
+        const manual=library.locator('.item-card').first();
+        await manual.locator('summary').click();
+        await manual.locator('.item-trt-input').fill('');
+        await manual.locator('.item-link').fill(base+'video-backgrounds/Sky.mp4?manual-flow');
+        await manual.locator('.item-link').press('Tab');
+        await library.waitForFunction(()=>/\d+:\d{2}/.test(document.querySelector('.item-card .item-trt-input').value));
         await library.close();
       });
       await caseRun('Real Firestore lyrics retrieval, lineup reload, text and video previews',async()=>{
