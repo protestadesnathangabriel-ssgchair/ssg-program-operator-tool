@@ -1,27 +1,31 @@
 /* A local-only, opt-in trace. Record fixed categories and protocol counters, never payloads. */
 (() => {
-  if (!(location.protocol === 'https:' && /^ssg-operate-v2-staging(?:-[a-z0-9]{2,7})?\.web\.app$/.test(location.hostname)) &&
+  if (!(location.protocol === 'https:' && /^ssg-operate-v2-staging(?:-[a-z0-9]{2,7})?\.(?:web\.app|firebaseapp\.com)$/.test(location.hostname)) &&
       !(window.SSG_STEP4_EMULATOR === true && location.hostname === ['127','0','0','1'].join('.'))) return;
-  if (new URLSearchParams(location.search).get('ssgTrace') !== '1') return;
-
-  const started = performance.now();
   const events = [];
-  const controller = new AbortController();
-  let observer, timer, active = true, nextFrame = 0, frameStart;
+  let started, controller, observer, timer, nextFrame = 0, frameStart;
+  let panel, startButton, downloadButton, status;
   const round = value => Math.round(value * 10) / 10;
   const time = () => round(performance.now() - started);
   function record(type, fields = {}) {
-    if (!active) return;
+    if (!controller) return;
+    if (performance.now() - started >= 90000) {
+      stop();
+      return;
+    }
     events.push({at: time(), type, ...fields});
     if (events.length === 600) stop();
   }
   function stop() {
-    active = false;
+    if (!controller) return;
     controller.abort();
+    controller = null;
     observer?.disconnect();
+    observer = null;
     clearTimeout(timer);
     cancelAnimationFrame(nextFrame);
-    if (button) button.textContent = 'Download trace';
+    nextFrame = 0;
+    updateControls();
   }
   function download() {
     stop();
@@ -33,44 +37,81 @@
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  let button;
-  document.addEventListener('DOMContentLoaded', () => {
-    button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'btn small';
-    button.textContent = active ? 'Stop and download trace' : 'Download trace';
-    Object.assign(button.style,{position:'fixed',bottom:'8px',right:'8px',zIndex:'2000'});
-    button.addEventListener('click',download);
-    document.body.appendChild(button);
-  }, {once:true});
-  timer = setTimeout(stop, 90000);
-  const input = event => event.target.matches?.('#page-editor .seq-title,#page-editor .seq-unified-input');
-  for (const type of ['beforeinput','input','compositionstart','compositionupdate','compositionend']) {
-    document.addEventListener(type, event => {
-      if (!input(event)) return;
-      const start = performance.now();
-      const mode = /^(?:insertText|insertCompositionText|insertReplacementText|insertFromPaste|insertLineBreak|deleteContentBackward|historyUndo|historyRedo)$/.test(event.inputType)
-        ? event.inputType : 'other';
-      record(type, {mode, composing: !!event.isComposing, delay: round(Math.max(0,start-event.timeStamp))});
-      if (type === 'beforeinput' || type === 'input') {
-        queueMicrotask(() => record(type+'Dispatch',{duration:round(performance.now()-start)}));
-        if (!nextFrame) {
-          frameStart = start;
-          const target = event.target;
-          nextFrame = requestAnimationFrame(() => {
-            nextFrame = 0;
-            record('inputFrame',{duration:round(performance.now()-frameStart),detached:!target.isConnected});
-          });
-        }
-      }
-    }, {capture:true,signal:controller.signal});
+  function updateControls() {
+    if (!panel) return;
+    startButton.hidden = !!controller;
+    downloadButton.hidden = !controller && !events.length;
+    downloadButton.textContent = controller ? 'Stop and Download' : 'Download Diagnostic Recording';
+    status.textContent = controller ? 'Recording diagnostics' : events.length ? 'Diagnostic recording stopped' : '';
   }
-  if (globalThis.PerformanceObserver?.supportedEntryTypes?.includes('longtask')) {
-    observer = new PerformanceObserver(list => {
-      for (const entry of list.getEntries()) record('longTask',{duration:round(entry.duration)});
-    });
-    observer.observe({type:'longtask'});
+
+  function mount(container) {
+    if (!container) return;
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = 'toolbar-left';
+      startButton = document.createElement('button');
+      downloadButton = document.createElement('button');
+      for (const button of [startButton, downloadButton]) {
+        button.type = 'button';
+        button.className = 'btn';
+      }
+      startButton.textContent = 'Start Diagnostic Recording';
+      startButton.addEventListener('click', start);
+      downloadButton.addEventListener('click', download);
+      status = document.createElement('span');
+      status.className = 'save-status';
+      status.setAttribute('role','status');
+      panel.append(startButton, downloadButton, status);
+      updateControls();
+    }
+    container.append(panel);
+  }
+
+  function reset() {
+    stop();
+    events.length = 0;
+    updateControls();
+  }
+
+  function start() {
+    if (controller) return;
+    events.length = 0;
+    started = performance.now();
+    controller = new AbortController();
+    const {signal} = controller;
+    timer = setTimeout(stop, 90000);
+    record('recordingStarted');
+    updateControls();
+    const input = event => event.target.matches?.('#page-editor .seq-title,#page-editor .seq-unified-input');
+    for (const type of ['beforeinput','input','compositionstart','compositionupdate','compositionend']) {
+      document.addEventListener(type, event => {
+        if (!input(event)) return;
+        const start = performance.now();
+        const mode = /^(?:insertText|insertCompositionText|insertReplacementText|insertFromPaste|insertLineBreak|deleteContentBackward|historyUndo|historyRedo)$/.test(event.inputType)
+          ? event.inputType : 'other';
+        record(type, {mode, composing: !!event.isComposing, delay: round(Math.max(0,start-event.timeStamp))});
+        if (!signal.aborted && (type === 'beforeinput' || type === 'input')) {
+          queueMicrotask(() => { if (!signal.aborted) record(type+'Dispatch',{duration:round(performance.now()-start)}); });
+          if (!nextFrame) {
+            frameStart = start;
+            const target = event.target;
+            nextFrame = requestAnimationFrame(() => {
+              nextFrame = 0;
+              record('inputFrame',{duration:round(performance.now()-frameStart),detached:!target.isConnected});
+            });
+          }
+        }
+      }, {capture:true,signal});
+    }
+    if (globalThis.PerformanceObserver?.supportedEntryTypes?.includes('longtask')) {
+      observer = new PerformanceObserver(list => {
+        if (signal.aborted) return;
+        for (const entry of list.getEntries()) record('longTask',{duration:round(entry.duration)});
+      });
+      observer.observe({type:'longtask'});
+    }
   }
   // Only application call sites supply fixed-schema fields; the trace never inspects user values.
-  window.SSGStagingTrace = Object.freeze({record,stop,get active(){return active;}});
+  window.SSGStagingTrace = Object.freeze({mount,record,stop,reset,get active(){return !!controller;}});
 })();

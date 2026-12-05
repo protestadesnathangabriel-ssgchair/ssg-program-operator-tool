@@ -1313,6 +1313,7 @@ function getStoredAuth(){
   }
 
   function showLoginGate(errorMessage){
+    window.SSGStagingTrace?.reset();
     document.body.classList.add('auth-locked');
     $('mainApp').innerHTML=`
       <div class="auth-gate">
@@ -1552,6 +1553,7 @@ function getStoredAuth(){
     if(page==='admin' && state.auth?.role!=='admin'){showToast('Administrator access is required.');return;}
     if(state.page==='tech' && page!=='tech') SSGTech.close();
     closeOperatorFollowModal();
+    if(page!=='editor'&&page!=='sequence')window.SSGStagingTrace?.stop();
     state.page=page;
     document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
     document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
@@ -1883,6 +1885,7 @@ function getStoredAuth(){
         </div>
       </div>
 
+      <div id="editorDiagnosticControls"></div>
       <button class="btn preview-toggle" type="button" aria-expanded="false" aria-controls="livePreviewBody" onclick="toggleEditorPreview(this)">Show preview</button>
       <div class="editor-workspace preview-collapsed">
         <div class="editor-pane">
@@ -1917,6 +1920,7 @@ function getStoredAuth(){
         <button class="btn" onclick="previewCurrentGuide()">Full Preview</button>
         <button class="btn" onclick="promptCurrentGuide()">Open Prompt</button>
               </div>`;
+    window.SSGStagingTrace?.mount($('editorDiagnosticControls'));
     renderSections();
     renderLivePreview();
     setupLivePreviewListener();
@@ -2011,6 +2015,7 @@ function getStoredAuth(){
         <span id="guideLiveStatus" class="save-status" role="status">Local draft</span>
         <button id="guideLiveRecovery" type="button" class="btn small" onclick="downloadLiveRecovery()" hidden>Download edits</button>
         <button id="guideLiveDismiss" type="button" class="btn small" onclick="dismissLiveConflict()" hidden>Discard conflict</button><button class="btn primary" onclick="saveGuideClient()">Save Sequence</button></div></div>
+      <div id="editorDiagnosticControls"></div>
       <button class="btn preview-toggle" type="button" aria-expanded="false" aria-controls="sequencePreviewBody" onclick="toggleEditorPreview(this)">Show preview</button>
       <div class="editor-workspace sequence-editor-workspace preview-collapsed">
         <div class="editor-pane">
@@ -2038,6 +2043,7 @@ function getStoredAuth(){
       </div>
       <div id="sequenceKeyboardGuideModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Program Sequence keyboard function guide" onclick="if(event.target===this)hideSequenceKeyboardGuide()"><div class="modal" style="max-width:620px"><div class="modal-head"><strong>PROGRAM SEQUENCE — KEYBOARD GUIDE</strong><button class="btn small" type="button" onclick="hideSequenceKeyboardGuide()">CLOSE</button></div><div class="modal-body" style="font-size:13px;line-height:1.6"><p><b>// ... //</b> — Toggles bold formatting for the text between the markers. The same <b>//</b> marker toggles it back off.</p><p><b>***text***</b> — Formats the text between the three-asterisk markers in red, bold, and italic.</p><p><b>***</b> on a line by itself — Toggles the existing technical-instruction formatting for following lines until toggled off with another standalone <b>***</b>.</p><p><b>TECH: text</b> — Formats that line as a technical instruction.</p><p><b>[text]</b> — Applies the existing green-highlighted host instruction formatting to the text inside brackets.</p><p><b>HOST NAME: text</b> — Uses the configured host color when the name matches a host configured above.</p><p style="color:var(--muted);font-size:11px;margin-bottom:0">These are the formatting patterns already supported by the current Program Sequence HTML. No new shortcuts are added.</p></div></div></div>
       <div class="sticky-actions"><button class="btn" onclick="previewCurrentGuide()">Full Preview</button><button class="btn" onclick="promptCurrentGuide()">Open Prompt</button><button class="btn" type="button" onclick="openSequenceWordExport()">Export to Word</button></div>`;
+    window.SSGStagingTrace?.mount($('editorDiagnosticControls'));
     renderSequenceItems();
     renderSequencePreview();
     setupSequencePreviewListener();

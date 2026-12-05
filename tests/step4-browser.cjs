@@ -83,7 +83,7 @@ const caseRun=async(name,run)=>{
   });
   const contexts=[],stopObservers=[];
   metrics.browserHttp={firestore:0,auth:0,worker:0};
-  async function open(account,url,clockSkew=0,mobile=false){
+  async function open(account,url,clockSkew=0,mobile=false,initialUrl=appBase){
     const context=await browser.newContext(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true}: {viewport:{width:1280,height:800}});
     contexts.push(context);
     await context.addInitScript(skew=>{
@@ -106,10 +106,11 @@ const caseRun=async(name,run)=>{
     page.setDefaultTimeout(18000);
     page.on('pageerror',error=>console.error('Browser error',error.stack?.split('\n').slice(0,5).join('\n')||error.message));
     page.on('console',message=>{if(message.text().startsWith('Live write rejected:'))console.error(message.text());});
-    await page.goto(appBase);
+    await page.goto(initialUrl);
     await page.getByRole('button',{name:'Continue with Google'}).waitFor();
     await page.evaluate(({email,password})=>firebase.auth().signInWithEmailAndPassword(email,password).then(()=>null),
       {email:account.email,password:passphrase});
+    assert.equal(new URL(page.url()).search,new URL(initialUrl).search,'auth preserves the loaded query');
     await page.goto(url);
     return page;
   }
@@ -130,7 +131,7 @@ const caseRun=async(name,run)=>{
     });
   }
   const populatedGuideRegression=()=>caseRun('Populated Guide media clear and new rows survive delayed transport, reconnect and checkpoint',async()=>{
-      const owner=await open(alice,editorUrl(recoveryFlow)+'&ssgTrace=1');
+      const owner=await open(alice,editorUrl(recoveryFlow));
       const peer=await open(bob,editorUrl(recoveryFlow));
       const display=await open(carol,promptUrl(recoveryFlow));
       await waiting(editorStatus(owner),'Live');
@@ -149,6 +150,7 @@ const caseRun=async(name,run)=>{
         await owner.locator('#gTitle').focus();
         assert.equal(await existing.getAttribute('data-media-url'),'','clearing Guide search must clear the selected media');
       }
+      await owner.getByRole('button',{name:'Start Diagnostic Recording'}).click();
       await existing.getByRole('button',{name:'Clear selected media'}).click();
       assert.equal(await existing.locator('.item-song-search').inputValue(),'');
       assert.equal(await existing.getAttribute('data-media-url'),'');
@@ -181,7 +183,7 @@ const caseRun=async(name,run)=>{
       await owner.getByRole('button',{name:'Save Guide',exact:true}).click();
       await waiting(owner.locator('#guideSaveStatus'),'Saved');
       const download=owner.waitForEvent('download');
-      await owner.getByRole('button',{name:'Stop and download trace'}).click();
+      await owner.getByRole('button',{name:'Stop and Download'}).click();
       const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
       const observations=JSON.parse(trace).events;
       for(const type of ['acknowledged','sent','reconnect','syncRedraw','checkpointSaved']){
@@ -195,8 +197,28 @@ const caseRun=async(name,run)=>{
       await Promise.all([owner.close(),peer.close(),display.close()]);
     });
   const mobileTraceRegression=()=>caseRun('Opt-in mobile trace captures timing and composition without input content',async()=>{
-    const phone=await open(alice,editorUrl(program)+'&ssgTrace=1',0,true);
+    const legacyUrl=appBase+'?ssgTrace=1';
+    const phone=await open(alice,legacyUrl,0,true,legacyUrl);
+    await phone.locator('#savedGuideList').waitFor();
+    await phone.evaluate(id=>editGuide(id),program);
     await waiting(editorStatus(phone),'Live');
+    assert.equal(new URL(phone.url()).search,'?ssgTrace=1','editor navigation preserves the loaded query');
+    assert.equal(await phone.evaluate(()=>SSGStagingTrace.active),false,'legacy query starts no capture');
+    await phone.goto(appBase);
+    await phone.locator('#savedGuideList').waitFor();
+    await phone.evaluate(id=>editGuide(id),program);
+    await waiting(editorStatus(phone),'Live');
+    assert.equal(new URL(phone.url()).search,'');
+    const start=phone.getByRole('button',{name:'Start Diagnostic Recording'});
+    const stop=phone.getByRole('button',{name:'Stop and Download'});
+    await start.scrollIntoViewIfNeeded();
+    assert(await start.isVisible());
+    assert.equal(await stop.isVisible(),false);
+    assert.equal(await phone.evaluate(()=>SSGStagingTrace.active),false);
+    await start.tap();
+    assert(await stop.isVisible());
+    await phone.evaluate(()=>renderEditor());
+    assert(await stop.isVisible(),'recording control survives editor redraw');
     await notes(phone).evaluate(input=>{
       input.focus();
       for(const type of ['compositionstart','compositionupdate','compositionend']){
@@ -206,7 +228,7 @@ const caseRun=async(name,run)=>{
     await notes(phone).fill('private-trace-sentinel');
     await phone.waitForTimeout(100);
     const download=phone.waitForEvent('download');
-    await phone.getByRole('button',{name:'Stop and download trace'}).click();
+    await stop.tap();
     const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
     assert(!/private-trace-sentinel/i.test(trace));
     const observations=JSON.parse(trace).events;

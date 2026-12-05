@@ -23,7 +23,7 @@ The repository’s Worker implementation for staging revision `364753b455c4c5340
 
 ## Owner-operated staging trace
 
-Use an explicitly authorized, populated **synthetic** Guide and a synthetic Sequence on the staging Hosting site. The current deployed page requires this candidate's **Hosting-only** release before the trace URL is available. Use the approved configuration and the Hosting-only command below. The Cloudflare Worker, Firestore rules and indexes have no required changes. Keep a separate observer signed in to staging and retain the existing program and Durable Object. Any edit or Save in this procedure writes to staging through the normal application and requires separate owner authorization.
+Use an explicitly authorized, populated **synthetic** Guide and a synthetic Sequence on the staging Hosting site. The current deployed page requires this candidate's **Hosting-only** release before the editor recording controls are available. Use the approved configuration and the Hosting-only command below. The Cloudflare Worker, Firestore rules and indexes have no required changes. Keep a separate observer signed in to staging and retain the existing program and Durable Object. Any edit or Save in this procedure writes to staging through the normal application and requires separate owner authorization.
 
 From a clean development-branch checkout of the candidate, an authorized operator can build and preflight against the previously approved staging config. The current `deploy-firebase` mode also publishes rules and indexes, so use the generated Hosting config with an explicit staging project and `--only hosting`.
 
@@ -43,9 +43,9 @@ test -f "$HOSTING_DIR/public/staging-diagnostics.js"
 )
 ```
 
-- Append `&ssgTrace=1` to the existing editor URL with a query string, or `?ssgTrace=1` when it has none. The on-screen **Stop and download trace** button confirms tracing is on. The page keeps up to 600 events in memory and stops after 90 seconds. Download before reload. Use a fresh trace for each short attempt. The trace sends no telemetry and adds no database or Worker requests.
+- Sign in as an approved staging officer, open Program Guide or Program Sequence, and press **Start Diagnostic Recording** inside the editor. The timer starts on that press. **Stop and Download** ends the session and saves the trace. After the 90-second or 600-event limit, use **Download Diagnostic Recording**. Download before reloading, signing out, or starting a new trace. The trace stays in memory, sends no telemetry and adds no database or Worker requests.
 - On the populated Guide, clear the existing synthetic selection using **Clear**, then add one standalone item, one section and one item inside it. Use short synthetic labels. Keep the observer open and note which edit returns or disappears, whether it reached the observer, and whether status reads Live, Conflict, Sync failed or Reconnecting. For one separately approved repeat, briefly disconnect and reconnect Wi-Fi or make one independent edit from the observer’s officer account. Click Save once after settling. Download the trace, then reload and compare both views. If Conflict or Sync failed appears, preserve the tab and its queue. Share only the diagnostic trace. A recovery copy can contain program data.
-- On the affected Android phone, open the long synthetic Sequence with the same opt-in URL. Type for 15 to 20 seconds on one TAKE, including repeated letters and a short composition or autocorrect operation. Have the second officer make one independent edit. Stop and download with focus still on the same TAKE if possible. The trace records input and composition event classes, elapsed times, animation-frame delay, supported long tasks, and focus detachment on sync redraws. Android’s event sequence and device lag are still required evidence.
+- On the affected Android phone, open the long synthetic Sequence and start a new recording from the editor. Type for 15 to 20 seconds on one TAKE, including repeated letters and a short composition or autocorrect operation. Have the second officer make one independent edit. Stop and download with focus still on the same TAKE if possible. The trace records input and composition event classes, elapsed times, animation-frame delay, supported long tasks, and focus detachment on sync redraws. Android’s event sequence and device lag are still required evidence.
 - In an authorized synthetic Guide or Sequence, select one representative song and, if available, one with an independently confirmed supported duration. Download a fresh trace after the result settles. Compare the trusted-duration flag, manual override, cache and browser outcomes, `trtApplied`, pending operations and subsequent `syncTrtChange`. A trusted field absent at resolver entry indicates loss before resolution if the approved document probe confirms that exact result has a supported duration. An applied value later changing with the same selection warrants checking mutation, revision and conflict events. `trtInaccessible` includes known restricted links or missing/unsupported URLs. `trtMetadataUnavailable` means the browser returned no usable duration and does not prove why.
 
 The browser trace contains operation UUIDs, up to 12 expected version UUIDs per batch plus the layout version, structural counts, pending counts, revisions and fixed result classifications. It excludes program and row IDs, field values, typed characters, document titles, media URLs, raw error messages and credentials. Only the operator downloads it.
@@ -58,6 +58,24 @@ node staging/song-duration-diagnostic.mjs --approved-staging-samples "${APPROVED
 ```
 
 A missing field differs from an unsupported or empty field. Valid numeric seconds or a clock field do not establish that the correct search result was used or that the resolver published it. Drive indexing remains cancelled.
+
+## Recording control follow-up
+
+The recorder in `fe1ef4a4223704fd6f82e89a30d77ddda2df398d` required `ssgTrace=1` at script load and began its limit before the officer signed in. It mounted its button at the viewport edge outside the editor. The controls now appear in the signed-in editor, and neither sign-in nor time on the dashboard uses the recording budget. The previous query does not start recording. The controls survive an editor redraw, and sign-out clears the trace. The Cloud network denied requests to the staging Hosting domains, so the deployed frontend revision and physical phone visibility could not be verified from this workspace.
+
+An operator with access to staging can check the frontend without signing in or querying Firestore. A Hosting fallback can return HTML for a missing JavaScript asset, so check the content type and compare file hashes with an approved package's `public/` files, which are also listed in its `manifest.json`.
+
+```bash
+STAGING_ORIGIN=https://ssg-operate-v2-staging.web.app
+STAGING_CHECK=$(mktemp -d)
+for FRONTEND_FILE in index.html staging-diagnostics.js; do
+  curl --fail --silent --show-error --location \
+    --header 'Cache-Control: no-cache' \
+    --output "$STAGING_CHECK/$FRONTEND_FILE" --write-out "%{http_code} %{content_type}\n" \
+    "$STAGING_ORIGIN/$FRONTEND_FILE"
+  sha256sum "$STAGING_CHECK/$FRONTEND_FILE"
+done
+```
 
 ## Isolated verification
 
