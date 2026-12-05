@@ -91,7 +91,7 @@ test('one paginated, typed migration with deployed adapter search, collisions an
     for(const key of [media,song,lyrics])assert.deepEqual((await read(destinationId,key)).fields,(await read(sourceId,key)).fields);
     assert.throws(()=>cli('migrate',...args),error=>error.status===2);
     assert.deepEqual(load('journal'),snapshot);
-    assert.throws(()=>cli('verify','--out',paths.verify,'--delay-ms','0'),error=>error.status===2);
+    assert.throws(()=>cli('verify','--out',paths.verify,'--max-reads','100','--delay-ms','0'),error=>error.status===2);
     assert.deepEqual(new Set(load('verify').verified),new Set([media,song,lyrics]));
     await deployedSearch();
     await write(destinationId,song,{title:str('edited after migration')});

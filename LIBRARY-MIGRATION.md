@@ -58,10 +58,15 @@ For a budget stop, review the dashboard and rerun the same command with the same
 ```bash
 node "$TOOL" verify --source "$SOURCE" --destination "$DESTINATION" \
   --plan "$RUN_DIR/plan.json" --journal "$RUN_DIR/journal.json" \
-  --max-reads 10000 --out "$RUN_DIR/verification.json"
+  --max-reads 10000 --out "$RUN_DIR/verification.json" \
+  --checkpoint "$RUN_DIR/verification.checkpoint.json"
 ```
 
-Verification reads only the destination. It checks typed fingerprints, recorded update timestamps, and reviewed collisions. Exit status `2` means one or more records need review. An unattempted, changed or unattributed record cannot count as verified. A fresh verification file is required on each run. In the existing staging app, use an approved officer account to sample actual media, song and lyrics searches, check a known duration, and open an authorized media link. Check that the Lyrics Prompter loads content by its original ID. Some Firebase SDKs interpret native cross-database document references as local references. The tool preserves the stored reference as-is, so review any such references separately if the library uses them. Search fields and URL strings are unaffected by that SDK behavior.
+Verification reads only the destination. It checks typed fingerprints, recorded update timestamps, and reviewed collisions. Exit status `2` means one or more records need review. An unattempted, changed or unattributed record cannot count as verified. Use the same checkpoint and report paths for every resume. The report is written only once all creation candidates and collisions have been examined. A checkpoint is updated atomically every 100 examined records and on controlled interruption, budget exhaustion, or exit. Use Ctrl+C for a controlled stop. A hard kill can require re-reading the tail after the last durable checkpoint. The original plan and journal are read-only inputs and must match their exact recorded bytes. The checkpoint also binds the source, destination, and canonical plan digest.
+
+The verifier prints progress at startup, every 30 seconds, and at exit. The remaining read budget covers every attempt, including authentication and transient retries. Exit status `0` means all records matched, `1` means verification stopped or failed, and `2` means verification completed with issues. Use Linux Cloud Shell with `flock`. The persistent `.verify.lock` and checkpoint `.lock` files can be left in place because the kernel releases their advisory locks when a process exits. Do not remove them while a verifier might still be running. An existing migration lock is checked separately.
+
+Resumed verification is **not a single point-in-time snapshot**. Keep staging libraries unchanged and all migration jobs stopped from the first verification run through the final report. In the existing staging app, use an approved officer account to sample actual media, song and lyrics searches, check a known duration, and open an authorized media link. Check that the Lyrics Prompter loads content by its original ID. Some Firebase SDKs interpret native cross-database document references as local references. The tool preserves the stored reference as-is, so review any such references separately if the library uses them. Search fields and URL strings are unaffected by that SDK behavior.
 
 ## 4. Roll back only with separate authorization
 

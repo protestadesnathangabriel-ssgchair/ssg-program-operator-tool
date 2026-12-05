@@ -3,7 +3,9 @@ import {closeSync,fsyncSync,openSync,readFileSync,renameSync,unlinkSync,writeFil
 import {dirname,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {firestore,validateProject,digest,Quota} from './firestore.mjs';
-import {inventory,compare,migrate,verify,rollback,validatePlan,validateJournal} from './workflow.mjs';
+import {inventory,compare,migrate,rollback,validatePlan,validateJournal} from './workflow.mjs';
+
+import {runVerification} from './verification.mjs';
 
 const read=path=>JSON.parse(readFileSync(path,'utf8'));
 function save(path,value,replace=false){
@@ -24,7 +26,7 @@ const commands={
   inventory:{required:['role','project','out'],optional:['page','max-reads','delay-ms','local']},
   compare:{required:['source','destination','source-inventory','destination-inventory','out'],optional:['local']},
   migrate:{required:['source','destination','plan','approve','journal','max-reads','max-writes'],optional:['batch','delay-ms','local']},
-  verify:{required:['source','destination','plan','journal','out'],optional:['max-reads','delay-ms','local']},
+  verify:{required:['source','destination','plan','journal','out','max-reads'],optional:['checkpoint','delay-ms','local']},
   rollback:{required:['source','destination','plan','approve-rollback','journal','max-reads','max-writes'],optional:['batch','delay-ms','local']}
 };
 const number=(opts,key,fallback,min,max)=>{
@@ -57,19 +59,17 @@ async function main(command,args){
       maximumNewWrites:plan.create.length,estimatedMigrationReads:plan.create.length*2,estimatedVerificationReads:plan.create.length+plan.collisions.length}));
     return;
   }
-  const plan=read(opts.plan);
-  validatePlan(plan,opts.source,opts.destination,opts.approve||opts['approve-rollback']||digest(plan));
   const destination=db(opts.destination,'destination');
   if(command==='verify'){
-    const journal=read(opts.journal);
-    validateJournal(journal,plan);
-    const result=await verify(plan,journal,destination);
-    save(opts.out,result);
+    const result=await runVerification({planPath:opts.plan,journalPath:opts.journal,checkpointPath:opts.checkpoint,
+      outPath:opts.out,source:opts.source,destination:opts.destination,quota,db:{get:destination.get}});
     console.log(JSON.stringify({verified:result.verified.length,issues:result.issues.length,
       changedCollisions:result.collisions.filter(row=>!row.unchanged).length}));
     if(result.issues.length||result.collisions.some(row=>!row.unchanged))process.exitCode=2;
     return;
   }
+  const plan=read(opts.plan);
+  validatePlan(plan,opts.source,opts.destination,opts.approve||opts['approve-rollback']||digest(plan));
   const lock=opts.journal+'.lock';
   const lockFd=openSync(lock,'wx',0o600);
   closeSync(lockFd);
