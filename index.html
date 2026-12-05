@@ -880,6 +880,7 @@ html[data-ssg-layout="phone"] .ssg-dashboard-columns{grid-template-columns:minma
 <script src="./live-model.js"></script>
 <script src="./live-config.js"></script>
 <script src="./live-worker.js"></script>
+<script src="./staging-diagnostics.js"></script>
 <script src="./live-client.js"></script>
 <script src="./live-dom.js"></script>
 <script src="./live-clock.js"></script>
@@ -2264,6 +2265,8 @@ function getStoredAuth(){
     const program=state.guide?.id, item=card.dataset.itemId;
     const key=JSON.stringify([program,item]);
     const request=Symbol();
+    const trace=globalThis.SSGStagingTrace;
+    trace?.record('trtStart',{library:!!fileId,trusted:!!knownDuration,manual:card.dataset.manualTrt==='1'});
     mediaDurationRequests.set(key,request);
     const currentCard=()=>{
       if(mediaDurationRequests.get(key)!==request||!editorVisible(program))return null;
@@ -2278,27 +2281,30 @@ function getStoredAuth(){
     const cacheKey=JSON.stringify([fileId||'',url||'']);
     const apply=seconds=>{
       const active=currentCard();
-      if(!active)return;
+      if(!active){trace?.record('trtStale');return;}
       if(fileId||url)mediaDurationCache.set(cacheKey,seconds);
       if(active.dataset.manualTrt==='1'){
+        trace?.record('trtManual');
         setStatus('Manual TRT retained');
         return;
       }
       const input=active.querySelector('.item-trt-input');
       input.value=formatTrtSeconds(seconds);
       input.dispatchEvent(Object.assign(new Event('input',{bubbles:true}),{ssgAutomatic:true}));
+      trace?.record('trtApplied');
       setStatus('TRT from media');
     };
     const supplied=Number(knownDuration)||parseTrtSeconds(knownDuration);
     if(Number.isFinite(supplied)&&supplied>0){apply(supplied);mediaDurationRequests.delete(key);return;}
-    if(mediaDurationCache.has(cacheKey)){apply(mediaDurationCache.get(cacheKey));mediaDurationRequests.delete(key);return;}
-    if(card.dataset.manualTrt==='1'){setStatus('Manual TRT retained');mediaDurationRequests.delete(key);return;}
+    if(mediaDurationCache.has(cacheKey)){trace?.record('trtCache');apply(mediaDurationCache.get(cacheKey));mediaDurationRequests.delete(key);return;}
+    if(card.dataset.manualTrt==='1'){trace?.record('trtManual');setStatus('Manual TRT retained');mediaDurationRequests.delete(key);return;}
     const input=card.querySelector('.item-trt-input');
     input.value='';
     input.dispatchEvent(Object.assign(new Event('input',{bubbles:true}),{ssgAutomatic:true}));
     let source;
     try{source=url&&new URL(url,location.href); }catch{}
     if(!source||!['http:','https:'].includes(source.protocol)||['drive.google.com','docs.google.com'].includes(source.hostname)){
+      trace?.record('trtInaccessible');
       setStatus('Enter TRT manually');
       mediaDurationRequests.delete(key);
       return;
@@ -2314,7 +2320,7 @@ function getStoredAuth(){
       media.removeAttribute('src');
       media.load();
       if(Number.isFinite(seconds)&&seconds>0)apply(seconds);
-      else setStatus('Enter TRT manually');
+      else {trace?.record('trtMetadataUnavailable');setStatus('Enter TRT manually');}
       if(mediaDurationRequests.get(key)===request)mediaDurationRequests.delete(key);
     };
     const timeout=setTimeout(()=>finish(null),8000);
@@ -2434,7 +2440,7 @@ function getStoredAuth(){
       <div class="form-grid">
         <div class="field"><label>Item Number / Cue</label><input class="item-number" aria-label="Item number or cue" value="${escAttr(item.number)}"></div>
         <div class="field" style="grid-column:span 2"><label>Item Title</label><input class="item-title" aria-label="Item title" value="${escAttr(item.title)}"></div>
-        <div class="field full song-picker"><label>MCGI Song / Media Search <span style="font-size:10px;color:var(--muted)">Library 1 → Library 2 fallback · audio / video / files</span></label><div class="media-picker-input"><input class="item-song-search" value="${escAttr(item.media)}" placeholder="Search MCGI song, media, or file..." aria-label="Search MCGI songs and media" autocomplete="off"></div><div class="song-picker-results"></div></div>
+        <div class="field full song-picker"><label>MCGI Song / Media Search <span style="font-size:10px;color:var(--muted)">Library 1 → Library 2 fallback · audio / video / files</span></label><div class="media-picker-input"><input class="item-song-search" value="${escAttr(item.media)}" placeholder="Search MCGI song, media, or file..." aria-label="Search MCGI songs and media" autocomplete="off"><button type="button" class="btn small guide-media-clear" aria-label="Clear selected media"${item.mediaUrl?'':' hidden'}>Clear</button></div><div class="song-picker-results"></div></div>
         <div class="field"><label>Start Time</label><input class="item-start time-input" aria-label="Item start time" value="${escAttr(item.startTime)}"></div>
         <div class="field"><label>End Time</label><input class="item-end time-input" aria-label="Item end time" value="${escAttr(item.endTime)}"></div>
         <div class="field full"><label>Move item <select aria-label="Move item to" onchange="moveItemTo(this)"><option value="">Choose a destination</option><option value="root">Guide level</option>${(state.guide.sections||[]).map(sec=>`<option value="${escAttr(sec.id)}">${esc(sec.title||'Section')}</option>`).join('')}</select></label></div>
@@ -2453,8 +2459,24 @@ function getStoredAuth(){
   function setupSongPicker(itemCard){
     const input=itemCard.querySelector('.item-song-search'),results=itemCard.querySelector('.song-picker-results');
     if(!input||!results)return;
+    const clearButton=itemCard.querySelector('.guide-media-clear');
     let timer=null;
     let seq=0;
+    clearButton.addEventListener('click',()=>{
+      clearTimeout(timer);
+      seq++;
+      const link=itemCard.querySelector('.item-link');
+      if(link.value===itemCard.dataset.mediaUrl)link.value='';
+      input.value='';
+      itemCard.dataset.mediaUrl='';
+      clearButton.hidden=true;
+      if(itemCard.dataset.manualTrt!=='1')itemCard.querySelector('.item-trt-input').value='';
+      itemCard.querySelector('.media-duration-status').textContent='';
+      results.classList.remove('show');
+      results.replaceChildren();
+      recalculateEditorTimes();
+      scheduleGuideAutoSave(true);
+    });
 
     function runSearch(q,requestSeq){
       const token=state.auth?.token||getStoredAuth()?.token||'';
@@ -2482,6 +2504,7 @@ function getStoredAuth(){
             // Item Title is a separate manual field and is never overwritten.
             input.value=title;
             itemCard.dataset.mediaUrl=link;
+            clearButton.hidden=!link;
             if(linkInput){
               linkInput.value=link;
               linkInput.dispatchEvent(new Event('input',{bubbles:true}));
@@ -2601,14 +2624,27 @@ function getStoredAuth(){
   }
   function editorGuideUpdate(entry,guide){
     const id=guide.id;
+    const trace=globalThis.SSGStagingTrace;
     if(!editorVisible(id)||composingEditorInput?.isConnected||
       document.activeElement?.closest('#page-editor .song-picker,#page-editor .media-picker'))return;
     if(state.guide.type!=='PROGRAM_SEQUENCE')syncGuide();
     const before=SSGLiveModel.fields(state.guide), after=SSGLiveModel.fields(guide);
     if(SSGLiveModel.equal(before,after))return;
+    if(trace?.active){
+      for(const key of Object.keys(before)){
+        if(!before[key]||before[key]===after[key]||key==='layout')continue;
+        const [kind,item,field]=SSGLiveModel.pathOf(key);
+        if(kind!=='item'||field!=='trt')continue;
+        const mediaKey=SSGLiveModel.fieldKey(['item',item,'mediaUrl']);
+        trace.record('syncTrtChange',{cleared:!after[key],sameSelection:before[mediaKey]===after[mediaKey]});
+      }
+    }
     const focus=document.activeElement;
     if(state.guide.type==='PROGRAM_SEQUENCE'&&focus?.matches('.seq-unified-input,.seq-title')&&
-      patchSequenceText(entry,guide,before,after,focus))return;
+      patchSequenceText(entry,guide,before,after,focus)){
+      trace?.record('syncTextPatch',{detached:!focus.isConnected});
+      return;
+    }
     const card=focus?.closest('[data-item-id],[data-section-id]');
     const identity=card?.dataset.itemId||card?.dataset.sectionId;
     const selector=focus?.id?'#'+CSS.escape(focus.id):focus?.classList[0]?'.'+CSS.escape(focus.classList[0]):null;
@@ -2621,7 +2657,9 @@ function getStoredAuth(){
     ]);
     const openDetails=new Set([...editor.querySelectorAll('details[open]')].map(detailKey));
     state.guide={...guide,updatedAt:state.guide.updatedAt,createdAt:state.guide.createdAt};
+    const start=trace&&performance.now();
     renderEditor();
+    trace?.record('syncRedraw',{detached:!!focus&&!focus.isConnected,duration:Math.round(performance.now()-start)});
     for(const details of editor.querySelectorAll('details'))if(openDetails.has(detailKey(details)))details.open=true;
     const target=identity?[...editor.querySelectorAll('[data-item-id],[data-section-id]')]
       .find(node=>(node.dataset.itemId||node.dataset.sectionId)===identity):$('page-editor');

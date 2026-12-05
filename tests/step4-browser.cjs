@@ -11,10 +11,11 @@ const {libraryFixtures}=require('../staging/library-fixtures.mjs');
 const worker='http://127.0.0.1:8787/';
 
 const base='http://127.0.0.1:8764/';
-const appBase=process.env.SSG_MOBILE_BASELINE?base+'.mobile-profile-baseline/':base;
+const appBase=(process.env.SSG_MOBILE_BASELINE||process.env.SSG_CRITICAL_BASELINE)?base+'.mobile-profile-baseline/':base;
 const fixtureId=crypto.randomUUID().slice(0,8);
 const passphrase='Synthetic-emulator-password-4';
 const program='sequence-'+fixtureId, flow='flow-'+fixtureId;
+const recoveryFlow='recovery-flow-'+fixtureId;
 const libraryFlow='library-flow-'+fixtureId, librarySequence='library-sequence-'+fixtureId;
 const output=process.env.SSG_STEP4_OUTPUT||'/tmp/ssg-step4-evidence';
 mkdirSync(output,{recursive:true});
@@ -58,7 +59,11 @@ const caseRun=async(name,run)=>{
   await env.withSecurityRulesDisabled(async context=>{
     const db=context.firestore();
     for(const account of [alice,bob,carol])await setDoc(doc(db,'users',account.uid),{role:'officer'});
-    for(const record of [flowRecord,sequenceRecord])await setDoc(doc(db,'guides',record.id),record);
+    const populatedGuide={...flowRecord,id:recoveryFlow,sections:[{id:'populated',title:'Existing Section',items:[
+      {id:'existing-nested',title:'Existing Nested Cue'}
+    ]}],standaloneItems:[{...flowRecord.standaloneItems[0],media:'Synthetic Legacy Film',
+      mediaUrl:base+'video-backgrounds/Sky.mp4',link:base+'video-backgrounds/Sky.mp4',_manualTrt:false}]};
+    for(const record of [flowRecord,sequenceRecord,populatedGuide])await setDoc(doc(db,'guides',record.id),record);
   });
   if(process.env.SSG_STEP4_LIBRARY)await env.withSecurityRulesDisabled(async context=>{
     const db=context.firestore();
@@ -123,6 +128,97 @@ const caseRun=async(name,run)=>{
       await firebase.firestore().enableNetwork();
       dispatchEvent(new Event('online'));
     });
+  }
+  const populatedGuideRegression=()=>caseRun('Populated Guide media clear and new rows survive delayed transport, reconnect and checkpoint',async()=>{
+      const owner=await open(alice,editorUrl(recoveryFlow)+'&ssgTrace=1');
+      const peer=await open(bob,editorUrl(recoveryFlow));
+      const display=await open(carol,promptUrl(recoveryFlow));
+      await waiting(editorStatus(owner),'Live');
+      await waiting(editorStatus(peer),'Live');
+      await owner.getByRole('button',{name:'Save Guide',exact:true}).click();
+      await waiting(owner.locator('#guideSaveStatus'),'Saved');
+      await owner.evaluate(()=>{
+        const api=SSGFirebase.live;
+        const commit=api.commit.bind(api);
+        const wait=new Promise(resolve=>{window.releaseGuideTransport=resolve;});
+        api.commit=async(...args)=>{await wait;return commit(...args);};
+      });
+      const existing=owner.locator('[data-item-id="opening"]');
+      if(process.env.SSG_CRITICAL_BASELINE){
+        await existing.locator('.item-song-search').fill('');
+        await owner.locator('#gTitle').focus();
+        assert.equal(await existing.getAttribute('data-media-url'),'','clearing Guide search must clear the selected media');
+      }
+      await existing.getByRole('button',{name:'Clear selected media'}).click();
+      assert.equal(await existing.locator('.item-song-search').inputValue(),'');
+      assert.equal(await existing.getAttribute('data-media-url'),'');
+      await owner.getByRole('button',{name:'Add Item',exact:true}).click();
+      await owner.locator('.standalone-item-card .item-title').last().fill('Standalone addition');
+      await owner.getByRole('button',{name:'Add Section',exact:true}).click();
+      await owner.locator('.sec-title').last().fill('Added Section');
+      await owner.getByRole('button',{name:'Add Item to Section',exact:true}).last().click();
+      await owner.locator('.section-card').last().locator('.item-title').fill('Nested addition');
+      await peer.locator('#gTitle').fill('Populated peer revision');
+      await waiting(programText(display),'Populated peer revision');
+      const check=async page=>{
+        assert.equal(await page.locator('[data-item-id="opening"] .item-song-search').inputValue(),'');
+        assert.equal(await page.locator('[data-item-id="opening"]').getAttribute('data-media-url'),'');
+        assert.deepEqual(await page.locator('.standalone-item-card .item-title').evaluateAll(nodes=>nodes.map(node=>node.value)),['Opening cue','Standalone addition']);
+        assert.equal(await page.locator('.sec-title').last().inputValue(),'Added Section');
+        assert.equal(await page.locator('.section-card').last().locator('.item-title').inputValue(),'Nested addition');
+      };
+      await check(owner);
+      await offline(owner);
+      await owner.evaluate(()=>window.releaseGuideTransport());
+      await check(owner);
+      await online(owner);
+      await waiting(editorStatus(owner),'Live');
+      await check(owner);
+      await waiting(programText(display),'Standalone addition');
+      await waiting(programText(display),'Nested addition');
+      await peer.waitForFunction(()=>document.querySelectorAll('.section-card').length===2);
+      await check(peer);
+      await owner.getByRole('button',{name:'Save Guide',exact:true}).click();
+      await waiting(owner.locator('#guideSaveStatus'),'Saved');
+      const download=owner.waitForEvent('download');
+      await owner.getByRole('button',{name:'Stop and download trace'}).click();
+      const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
+      const observations=JSON.parse(trace).events;
+      for(const type of ['acknowledged','sent','reconnect','syncRedraw','checkpointSaved']){
+        assert(observations.some(row=>row.type===type),type+' captured');
+      }
+      assert(observations.some(row=>row.operations?.['media-clear']));
+      assert(!/Synthetic Legacy Film|Standalone addition|Nested addition|video-backgrounds|opening|Bearer/.test(trace));
+      await owner.reload();
+      await waiting(editorStatus(owner),'Live');
+      await check(owner);
+      await Promise.all([owner.close(),peer.close(),display.close()]);
+    });
+  const mobileTraceRegression=()=>caseRun('Opt-in mobile trace captures timing and composition without input content',async()=>{
+    const phone=await open(alice,editorUrl(program)+'&ssgTrace=1',0,true);
+    await waiting(editorStatus(phone),'Live');
+    await notes(phone).evaluate(input=>{
+      input.focus();
+      for(const type of ['compositionstart','compositionupdate','compositionend']){
+        input.dispatchEvent(new CompositionEvent(type,{bubbles:true,data:'PRIVATE-TRACE-SENTINEL'}));
+      }
+    });
+    await notes(phone).fill('private-trace-sentinel');
+    await phone.waitForTimeout(100);
+    const download=phone.waitForEvent('download');
+    await phone.getByRole('button',{name:'Stop and download trace'}).click();
+    const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
+    assert(!/private-trace-sentinel/i.test(trace));
+    const observations=JSON.parse(trace).events;
+    for(const type of ['compositionstart','compositionupdate','compositionend','input','inputDispatch','inputFrame']){
+      assert(observations.some(row=>row.type===type),type+' captured');
+    }
+    await phone.close();
+  });
+  if(process.env.SSG_CRITICAL_ONLY){
+    try{await populatedGuideRegression();await mobileTraceRegression();}
+    finally{await browser.close();await env.cleanup();}
+    return;
   }
   const a=await open(alice,editorUrl(program),0,Boolean(process.env.SSG_MOBILE_PROFILE));
   const b=await open(bob,promptUrl(program));
@@ -357,6 +453,8 @@ const caseRun=async(name,run)=>{
       await screenshot(onsite,'onsite-remote-guide');
       await Promise.all([guideEditor.close(),guidePrompt.close(),onsite.close()]);
     });
+    await populatedGuideRegression();
+    await mobileTraceRegression();
     if(process.env.SSG_STEP4_LIBRARY)await caseRun('Incoming edits preserve active IME composition',async()=>{
       await notes(a,10).evaluate(node=>{
         window.composingTake=node;
@@ -491,7 +589,15 @@ const caseRun=async(name,run)=>{
         await first.locator('summary').click();
         await first.locator('.seq-media').fill('historical restricted '+fixtureId);
         await first.getByText('Synthetic Historical Restricted '+fixtureId,{exact:true}).click();
-        await waiting(first.locator('.media-duration-status'),'Enter TRT manually');
+        try{await waiting(first.locator('.media-duration-status'),'Enter TRT manually');}
+        catch(error){
+          console.error('Synthetic TRT fixture after selection',await first.evaluate(card=>({
+            open:card.querySelector('details').open,status:card.querySelector('.media-duration-status').textContent,
+            trt:card.querySelector('.item-trt-input').value,manual:card.dataset.manualTrt,
+            selected:card.dataset.mediaUrl.includes('synthetic-no-duration'),sync:document.querySelector('#guideLiveStatus').textContent
+          })));
+          throw error;
+        }
         assert.equal(await first.locator('.item-trt-input').inputValue(),'');
         await first.locator('.item-trt-input').fill('2:00');
         await first.locator('.seq-media').fill('harmony song');

@@ -27,7 +27,7 @@ function source(revision,path){
   return execFileSync('git',['show',revision+':'+path],{maxBuffer:32*1024*1024});
 }
 const frontend=['index.html','workspace.css','favicon.ico','favicon.png','SSG Operator Tool Logo.png','firebase-adapter.js',
-  'guide-order.js','live-config.js','live-model.js','live-client.js','live-clock.js','live-dom.js','live-worker.js',
+  'guide-order.js','live-config.js','live-model.js','live-client.js','live-clock.js','live-dom.js','live-worker.js','staging-diagnostics.js',
   'onsite-tech-view.js','program-flow-export.js','program-sequence-export.js'];
 const media=['Blue Orange Formal','Blue Spotlights','Green Lens','Light Blue Zoom Flares','Pink Lens','Sky'];
 for(const name of media)frontend.push('video-backgrounds/'+name+'.mp4','video-backgrounds/posters/'+name+'.jpg');

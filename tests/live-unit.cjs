@@ -228,3 +228,136 @@ test('slow IndexedDB writes coalesce without sending a batch before it is saved'
     engine.close();
   }
 });
+
+test('populated Guide edits survive a lost commit result and an independent peer revision',async()=>{
+  const worker=await import('../worker/model.mjs');
+  const uid='officer';
+  const flow={id:'existing-flow',title:'Synthetic existing guide',type:'PROGRAM_FLOW',
+    sections:[{id:'section',title:'Existing section',items:[{id:'nested',title:'Existing nested'}]}],
+    standaloneItems:[{id:'cue',title:'Opening',media:'Synthetic Legacy Film',mediaUrl:'https://example.invalid/film'}],
+    entryOrder:['item:cue','section:section']};
+  let authoritative=worker.seed(flow,flow.id);
+  const peer=next(flow,g=>g.sections[0].title='Remote revised section');
+  authoritative=worker.apply(authoritative,operation(flow,peer,authoritative,uid+':'+crypto.randomUUID()),uid).state;
+  const data=new Map(), attempts=[], seen=[];
+  let receive, disconnect, release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let replay;
+  const started=new Promise(resolve=>{replay=resolve;});
+  const api={
+    subscribe(_id,next,fail){receive=next;disconnect=fail;queueMicrotask(()=>next(worker.snapshot(authoritative),true));return()=>{};},
+    async commit(_id,batch){
+      attempts.push(batch.id);
+      await gate;
+      const applied=worker.apply(authoritative,batch,uid);
+      assert(!applied.conflict,applied.conflict);
+      if(applied.state)authoritative=applied.state;
+      if(attempts.length===1){
+        disconnect(Object.assign(Error('Lost commit result'),{code:'unavailable'}));
+        replay();
+        throw Object.assign(Error('Lost commit result'),{code:'unavailable'});
+      }
+      receive(worker.snapshot(authoritative),true);
+      return {committed:true};
+    },
+    async checkpoint(){return model.guide(authoritative);}
+  };
+  const store={read:async key=>data.get(key),write:async(key,value)=>data.set(key,structuredClone(value))};
+  const identity=uid+':'+crypto.randomUUID();
+  const connect=()=>SSGLiveClient.connect({api,baseline:flow,uid,client:identity,store,editor:true,
+    onState:guide=>seen.push(guide),onStatus:()=>{}});
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  let client=connect();
+  try{
+    await settle();
+    let previous=client.current();
+    const edits=[
+      g=>Object.assign(g.standaloneItems[0],{media:'',mediaUrl:''}),
+      g=>{g.standaloneItems.push({id:'new',title:'Standalone'});g.entryOrder.push('item:new');},
+      g=>{g.sections.push({id:'added',title:'New section',items:[]});g.entryOrder.push('section:added');},
+      g=>g.sections[1].items.push({id:'inside',title:'Nested addition'})
+    ];
+    for(const edit of edits){
+      const after=next(previous,edit);
+      client.edit(previous,after);
+      assert.deepEqual(client.current(),after);
+      previous=after;
+    }
+    release();
+    await started;
+    await settle();
+    client.close();
+    client=connect();
+    await settle();
+    assert.deepEqual(client.current(),previous);
+    assert.deepEqual(await client.save(),previous);
+    assert.deepEqual(model.guide(worker.snapshot(authoritative)),previous);
+    assert.equal(attempts.length,1,'receipt removes a committed batch after reconnect');
+  }finally{client.close();}
+});
+
+test('adding then removing a Guide row before sending does not reject unrelated media clearing',async()=>{
+  const worker=await import('../worker/model.mjs');
+  const uid='officer', flow={id:'undo-flow',title:'Existing Guide',type:'PROGRAM_FLOW',
+    standaloneItems:[{id:'cue',title:'Existing',media:'Synthetic Legacy Film'},{id:'old',title:'Seeded row'}]};
+  let state=worker.seed(flow,flow.id);
+  const api={
+    subscribe(_id,receive){queueMicrotask(()=>receive(worker.snapshot(state),true));this.receive=receive;return()=>{};},
+    async commit(_id,batch){
+      try{state=worker.apply(state,batch,uid).state;}
+      catch(error){throw Object.assign(error,{code:'invalid-argument'});}
+      this.receive(worker.snapshot(state),true);
+      return {committed:true};
+    },
+    async checkpoint(){return model.guide(state);}
+  };
+  const client=SSGLiveClient.connect({api,baseline:flow,uid,client:uid+':'+crypto.randomUUID(),editor:true,
+    store:{read:async()=>null,write:async()=>{}},onState:()=>{},onStatus:()=>{}});
+  try{
+    await new Promise(resolve=>setImmediate(resolve));
+    const added=next(client.current(),g=>{
+      g.standaloneItems[1].title='Edited before removal';
+      g.standaloneItems.push({id:'temporary',title:'Temporary'});
+    });
+    client.edit(client.current(),added);
+    const cleared=next(added,g=>{g.standaloneItems.splice(1);g.standaloneItems[0].media='';});
+    client.edit(added,cleared);
+    assert.deepEqual(await client.save(),cleared);
+  }finally{client.close();}
+});
+
+test('a competing layout version keeps the rejected Guide addition in explicit recovery',async()=>{
+  const worker=await import('../worker/model.mjs');
+  const uid='officer';
+  const flow={id:'conflicted-flow',type:'PROGRAM_FLOW',title:'Existing',sections:[
+    {id:'existing-section',title:'Section',items:[{id:'existing-item',title:'Cue'}]}
+  ]};
+  let state=worker.seed(flow,flow.id);
+  let receive, status, checkpointCalls=0;
+  const api={
+    subscribe(_id,callback){receive=callback;queueMicrotask(()=>receive(worker.snapshot(state),true));return()=>{};},
+    async commit(_id,batch){
+      const result=worker.apply(state,batch,uid);
+      assert.equal(result.conflict,'layout');
+      return result;
+    },
+    async checkpoint(){checkpointCalls++;}
+  };
+  const client=SSGLiveClient.connect({api,baseline:flow,uid,client:uid+':'+crypto.randomUUID(),
+    editor:true,store:{read:async()=>null,write:async()=>{}},onState:()=>{},onStatus:value=>{status=value;}});
+  try{
+    await new Promise(resolve=>setImmediate(resolve));
+    const before=client.current();
+    const local=next(before,g=>g.standaloneItems.push({id:'local-addition',title:'Local'}));
+    client.edit(before,local);
+    assert.equal(client.current().standaloneItems[0].id,'local-addition');
+    const peer=next(before,g=>g.sections[0].items.push({id:'peer-addition',title:'Peer'}));
+    state=worker.apply(state,operation(before,peer,state,uid+':'+crypto.randomUUID()),uid).state;
+    receive(worker.snapshot(state),true);
+    await assert.rejects(client.save(),/Download conflicting edits/);
+    assert.equal(status,'Conflict');
+    assert.equal(checkpointCalls,0);
+    assert.equal(client.recovery().recoveries[0].changes.layout.value.items[0],'local-addition');
+    assert.equal(client.current().sections[0].items[1].id,'peer-addition');
+  }finally{client.close();}
+});
