@@ -11,6 +11,7 @@ const {libraryFixtures}=require('../staging/library-fixtures.mjs');
 const worker='http://127.0.0.1:8787/';
 
 const base='http://127.0.0.1:8764/';
+const appBase=process.env.SSG_MOBILE_BASELINE?base+'.mobile-profile-baseline/':base;
 const fixtureId=crypto.randomUUID().slice(0,8);
 const passphrase='Synthetic-emulator-password-4';
 const program='sequence-'+fixtureId, flow='flow-'+fixtureId;
@@ -31,8 +32,8 @@ async function signUp(label){
   assert(response.ok,JSON.stringify(result.error));
   return {email,uid:result.localId,token:result.idToken};
 }
-const editorUrl=id=>base+'?guideId='+id;
-const promptUrl=id=>base+'?mode=display&guideId='+id;
+const editorUrl=id=>appBase+'?guideId='+id;
+const promptUrl=id=>appBase+'?mode=display&guideId='+id;
 const editorStatus=page=>page.locator('#guideLiveStatus');
 const programText=page=>page.locator('#displayZoomContent');
 const waiting=(locator,text)=>locator.filter({hasText:text}).waitFor({timeout:15000});
@@ -64,6 +65,10 @@ const caseRun=async(name,run)=>{
     for(const [path,record] of Object.entries(libraryFixtures(base.slice(0,-1))))await setDoc(doc(db,path),record);
     await setDoc(doc(db,'songLibrary','legacy-'+fixtureId),{name:'Café Legacy Song',
       searchTerms:['café','legacy'],url:base+'video-backgrounds/Sky.mp4',mimeType:'video/mp4',trt:'1:35'});
+    await setDoc(doc(db,'songLibrary','trusted-clock-'+fixtureId),{title:'Synthetic Trusted Clock '+fixtureId,
+      link:'https://drive.google.com/file/d/synthetic/view',searchTerms:['synthetic','trusted','clock'],duration:'1:35'});
+    await setDoc(doc(db,'songLibrary','historical-'+fixtureId),{title:'Synthetic Historical Restricted '+fixtureId,
+      link:'https://drive.google.com/file/d/synthetic-no-duration/view',searchTerms:['synthetic','historical','restricted']});
     await setDoc(doc(db,'lyricsLibrary','legacy-'+fixtureId),{name:'Piñata Legacy Lyrics',
       searchTerms:['piñata','legacy'],content:'SYNTHETIC LEGACY VERSE',version:'Legacy test'});
     await setDoc(doc(db,'guides',libraryFlow),{...flowRecord,id:libraryFlow,
@@ -73,8 +78,8 @@ const caseRun=async(name,run)=>{
   });
   const contexts=[],stopObservers=[];
   metrics.browserHttp={firestore:0,auth:0,worker:0};
-  async function open(account,url,clockSkew=0){
-    const context=await browser.newContext({viewport:{width:1280,height:800}});
+  async function open(account,url,clockSkew=0,mobile=false){
+    const context=await browser.newContext(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true}: {viewport:{width:1280,height:800}});
     contexts.push(context);
     await context.addInitScript(skew=>{
       window.SSG_STEP4_EMULATOR=true;
@@ -96,7 +101,7 @@ const caseRun=async(name,run)=>{
     page.setDefaultTimeout(18000);
     page.on('pageerror',error=>console.error('Browser error',error.stack?.split('\n').slice(0,5).join('\n')||error.message));
     page.on('console',message=>{if(message.text().startsWith('Live write rejected:'))console.error(message.text());});
-    await page.goto(base);
+    await page.goto(appBase);
     await page.getByRole('button',{name:'Continue with Google'}).waitFor();
     await page.evaluate(({email,password})=>firebase.auth().signInWithEmailAndPassword(email,password).then(()=>null),
       {email:account.email,password:passphrase});
@@ -119,10 +124,102 @@ const caseRun=async(name,run)=>{
       dispatchEvent(new Event('online'));
     });
   }
-  const a=await open(alice,editorUrl(program));
+  const a=await open(alice,editorUrl(program),0,Boolean(process.env.SSG_MOBILE_PROFILE));
   const b=await open(bob,promptUrl(program));
   const c=await open(carol,editorUrl(program));
   try{
+    if(process.env.SSG_MOBILE_PROFILE){
+      const phone=a;
+      await waiting(editorStatus(phone),'Live');
+      const cdp=await phone.context().newCDPSession(phone);
+      metrics.mobile=[];
+      for(const rate of [1,4]){
+        await cdp.send('Emulation.setCPUThrottlingRate',{rate});
+        const input=notes(phone,12);
+        await input.fill('');
+        await input.focus();
+        await phone.evaluate(()=>{
+          const target=document.activeElement;
+          window.inputTiming?.stop();
+          const events=new AbortController();
+          const timing={handlers:[],render:[],tasks:[],target,stop:()=>{events.abort();observer.disconnect();}};
+          window.inputTiming=timing;
+          const matches=e=>e.target.matches('.sequence-item[data-item-id="take-12"] .seq-unified-input');
+          const starts=new WeakMap();
+          let beforeInput;
+          window.addEventListener('beforeinput',e=>{if(matches(e))beforeInput=performance.now();},{capture:true,signal:events.signal});
+          window.addEventListener('input',e=>{
+            if(matches(e))starts.set(e,beforeInput??performance.now());
+            beforeInput=undefined;
+          },{capture:true,signal:events.signal});
+          window.addEventListener('input',e=>{
+            if(!starts.has(e))return;
+            const start=starts.get(e);
+            timing.handlers.push(performance.now()-start);
+            requestAnimationFrame(()=>timing.render.push(performance.now()-start));
+          },{signal:events.signal});
+          const observer=new PerformanceObserver(list=>timing.tasks.push(...list.getEntries().map(row=>row.duration)));
+          observer.observe({type:'longtask'});
+        });
+        const text='aabbcc quick typing '.repeat(10)+'last profile '+rate;
+        for(let i=0;i<text.length;i++){
+          await phone.keyboard.insertText(text[i]);
+          if(i%40===20)await title(c,15).fill('PEER '+rate+' '+i);
+          await sleep(12);
+        }
+        const local=await input.inputValue();
+        const expected=text.toUpperCase();
+        assert.equal(local,expected);
+        const sent=performance.now();
+        await waiting(programText(b),expected);
+        const observation=await phone.evaluate(()=>({
+          handlers:inputTiming.handlers,render:inputTiming.render,tasks:inputTiming.tasks,
+          sameNode:inputTiming.target===document.activeElement
+        }));
+        const p95=values=>values.sort((a,b)=>a-b)[Math.ceil(values.length*.95)-1];
+        metrics.mobile.push({rate,inputs:text.length,handlerSamples:observation.handlers.length,
+          handlerP95:p95(observation.handlers),frameP95:p95(observation.render),longTasks:observation.tasks.length,
+          finalRemoteMs:Math.round(performance.now()-sent),sameNode:observation.sameNode,exact:true});
+      }
+      if(!process.env.SSG_MOBILE_BASELINE){
+        const input=notes(phone,12);
+        await input.press('End');
+        const before=await input.inputValue();
+        await phone.keyboard.press('Shift+Enter');
+        await phone.keyboard.insertText('aa');
+        await phone.keyboard.press('Backspace');
+        await phone.keyboard.press('Control+z');
+        assert((await input.inputValue()).endsWith('AA'));
+        await phone.keyboard.press('ArrowLeft');
+        await phone.keyboard.insertText('b');
+        assert((await input.inputValue()).startsWith(before));
+        await input.evaluate(node=>{
+          node.setSelectionRange(node.value.length,node.value.length);
+          node.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+          node.value+=' ñ';
+          node.dispatchEvent(new CompositionEvent('compositionupdate',{bubbles:true,data:'ñ'}));
+          node.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true,data:'ñ'}));
+          if(!node.value.endsWith('ñ'))throw Error('IME text was rewritten');
+          node.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'ñ'}));
+        });
+        assert((await input.inputValue()).endsWith('Ñ'));
+        await input.evaluate(node=>{
+          const data=new DataTransfer();
+          data.setData('text/plain',' paste https://example.invalid/KeepCase');
+          node.setSelectionRange(node.value.length,node.value.length);
+          if(node.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}))){
+            // Synthetic events have no default insertion when the native edit command is unavailable.
+            node.setRangeText(data.getData('text/plain'),node.value.length,node.value.length,'end');
+            node.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste'}));
+          }
+        });
+        const expected=await input.inputValue();
+        assert(expected.endsWith(' PASTE https://example.invalid/KeepCase'));
+        await c.waitForFunction(value=>document.querySelector('[data-item-id="take-12"] .seq-unified-input')?.value===value,expected);
+      }
+      await phone.close();
+      return;
+    }
     if(!process.env.SSG_STEP4_LIBRARY_ONLY){
     await caseRun('Independent accounts and unsaved sequence text',async()=>{
       await waiting(editorStatus(a),'Live');
@@ -368,6 +465,11 @@ const caseRun=async(name,run)=>{
         await library.waitForFunction(()=>document.querySelector('.item-trt-input').value==='0:45'||document.querySelector('.item-trt-input').value==='00:45');
         assert.match(await guideCard.locator('.item-link').inputValue(),/Sky\.mp4$/);
         assert.match(await library.locator('.item-card').nth(1).locator('.item-start').inputValue(),/9:00:45/);
+        await guideCard.locator('.item-song-search').fill('trusted clock '+fixtureId);
+        await guideCard.getByText('Synthetic Trusted Clock '+fixtureId,{exact:true}).click();
+        assert.match(await guideCard.locator('.item-trt-input').inputValue(),/^0?1:35$/);
+        assert.match(await library.locator('.item-card').nth(1).locator('.item-start').inputValue(),/9:01:35/);
+
         await library.evaluate(id=>editGuide(id),librarySequence);
         await waiting(editorStatus(library),'Live');
         const first=library.locator('.sequence-item').first();
@@ -377,6 +479,20 @@ const caseRun=async(name,run)=>{
         await first.getByText('Synthetic Café Video',{exact:true}).click();
         assert.match(await first.locator('.item-trt-input').inputValue(),/^0?1:02$/);
         assert.match(await library.locator('.sequence-item').nth(1).locator('.seq-time').inputValue(),/9:01:02/);
+        await first.locator('.seq-media').fill('trusted clock '+fixtureId);
+        await first.getByText('Synthetic Trusted Clock '+fixtureId,{exact:true}).click();
+        assert.match(await first.locator('.item-trt-input').inputValue(),/^0?1:35$/);
+        assert.match(await library.locator('.sequence-item').nth(1).locator('.seq-time').inputValue(),/9:01:35/);
+        await library.getByRole('button',{name:'Save Sequence',exact:true}).click();
+        await waiting(library.locator('#guideSaveStatus'),'Saved');
+        await library.goto(editorUrl(librarySequence));
+        await waiting(editorStatus(library),'Live');
+        assert.match(await first.locator('.item-trt-input').inputValue(),/^0?1:35$/);
+        await first.locator('summary').click();
+        await first.locator('.seq-media').fill('historical restricted '+fixtureId);
+        await first.getByText('Synthetic Historical Restricted '+fixtureId,{exact:true}).click();
+        await waiting(first.locator('.media-duration-status'),'Enter TRT manually');
+        assert.equal(await first.locator('.item-trt-input').inputValue(),'');
         await first.locator('.item-trt-input').fill('2:00');
         await first.locator('.seq-media').fill('harmony song');
         await first.getByText('Synthetic Harmony Song',{exact:true}).click();

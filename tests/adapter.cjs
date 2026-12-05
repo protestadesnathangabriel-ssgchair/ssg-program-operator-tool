@@ -9,7 +9,9 @@ const uid = 'synthetic-user';
 const backend = new Map([
   ['users/'+uid,{role:'officer'}],
   ['mediaLibrary/media-1',{name:'Synthetic media asset',duration:'01:35'}],
-  ['songLibrary/song-1',{title:'Synthetic song',durationSeconds:0,trtSeconds:72}]
+  ['songLibrary/song-1',{title:'Synthetic song',durationSeconds:0,trtSeconds:72}],
+  ['songLibrary/song-2',{title:'Synthetic source without duration',durationSeconds:true,trt:'75 milliseconds'}],
+  ['songLibrary/song-3',{title:'Synthetic decimal duration',durationSeconds:'85.5'}]
 ]);
 const doc = (key, id) => ({id,exists:backend.has(key),data:()=>structuredClone(backend.get(key))});
 let roleReads=0,searchQueries=0;
@@ -65,6 +67,8 @@ const call = (method,args) => new Promise((resolve,reject)=>window.google.script
   assert.equal(searchQueries-beforeQueries,2);
   assert.equal(assets.find(asset=>asset.id==='media-1').durationSeconds,95);
   assert.equal(assets.find(asset=>asset.id==='song-1').durationSeconds,72);
+  assert.equal(assets.find(asset=>asset.id==='song-2').durationSeconds,null);
+  assert.equal(assets.find(asset=>asset.id==='song-3').durationSeconds,85.5);
   backend.set('users/'+uid,{role:'viewer'});
   assert.equal((await window.SSGFirebase.validateCurrentUser()).role,'viewer');
   for(const method of ['saveGuide','publishGuideDraft','searchProgramAssets','getOfficerRequests']){

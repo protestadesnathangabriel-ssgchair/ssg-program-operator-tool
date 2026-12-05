@@ -2213,7 +2213,7 @@ function getStoredAuth(){
   function updateSequenceInputPreview(target){
     const root=$('sequencePreviewBody');
     if(!root||matchMedia('(max-width: 980px)').matches&&root.closest('.preview-collapsed'))return;
-    const id=target.matches('.seq-unified-input')&&target.closest('.sequence-item')?.dataset.itemId;
+    const id=target.matches('.seq-unified-input,.seq-title')&&target.closest('.sequence-item')?.dataset.itemId;
     const existing=id&&root.querySelector('[data-item-id="'+CSS.escape(id)+'"]');
     if(!existing){renderSequencePreview();return;}
     const items=state.guide.sections[0].items;
@@ -2304,7 +2304,8 @@ function getStoredAuth(){
       return;
     }
     setStatus('Reading media duration…');
-    const media=document.createElement(/video/i.test(mimeType)||/\.(mp4|webm|mov)$/i.test(source.pathname)?'video':'audio');
+    const audio=/^audio\//i.test(mimeType)||/\.(mp3|m4a|aac|wav|flac|ogg|opus)$/i.test(source.pathname);
+    const media=document.createElement(audio?'audio':'video');
     media.preload='metadata';
     const finish=(seconds)=>{
       clearTimeout(timeout);
@@ -2584,7 +2585,8 @@ function getStoredAuth(){
   function renderLiveStatus(entry){
     const status=$('guideLiveStatus');
     if(!status)return;
-    status.textContent=entry?.status||'Local draft · save to go live';
+    const label=entry?.status||'Local draft · save to go live';
+    if(status.textContent!==label)status.textContent=label;
     $('guideLiveRecovery').hidden=!(entry&&['Conflict','Sync failed','Offline','Local storage unavailable'].includes(entry.status));
     $('guideLiveDismiss').hidden=entry?.status!=='Conflict';
   }
@@ -2601,10 +2603,12 @@ function getStoredAuth(){
     const id=guide.id;
     if(!editorVisible(id)||composingEditorInput?.isConnected||
       document.activeElement?.closest('#page-editor .song-picker,#page-editor .media-picker'))return;
-    syncGuide();
+    if(state.guide.type!=='PROGRAM_SEQUENCE')syncGuide();
     const before=SSGLiveModel.fields(state.guide), after=SSGLiveModel.fields(guide);
     if(SSGLiveModel.equal(before,after))return;
     const focus=document.activeElement;
+    if(state.guide.type==='PROGRAM_SEQUENCE'&&focus?.matches('.seq-unified-input,.seq-title')&&
+      patchSequenceText(entry,guide,before,after,focus))return;
     const card=focus?.closest('[data-item-id],[data-section-id]');
     const identity=card?.dataset.itemId||card?.dataset.sectionId;
     const selector=focus?.id?'#'+CSS.escape(focus.id):focus?.classList[0]?'.'+CSS.escape(focus.classList[0]):null;
@@ -2671,8 +2675,10 @@ function getStoredAuth(){
     const after=clone(state.guide);
     entry.connection.edit(entry.before,after);
     entry.before=after;
+    scheduleIdleCheckpoint(entry,after.id);
+  }
+  function scheduleIdleCheckpoint(entry,id){
     clearTimeout(entry.checkpointTimer);
-    const id=after.id;
     entry.checkpointTimer=setTimeout(()=>{
       entry.checkpointTimer=null;
       if(entry.status!=='Live')return;
@@ -2695,6 +2701,76 @@ function getStoredAuth(){
     return !newer;
   }
 
+  function normalizeTakeInput(input){
+    const raw=input.value, canonical=sequenceCaps(raw);
+    if(raw!==canonical){
+      const start=input.selectionStart,end=input.selectionEnd,direction=input.selectionDirection;
+      input.value=canonical;
+      if(start!==null&&end!==null)input.setSelectionRange(sequenceCaps(raw,start),sequenceCaps(raw,end),direction);
+    }
+    return canonical;
+  }
+  function patchSequenceText(entry,guide,before,after,focus){
+    const activeId=focus.closest('.sequence-item')?.dataset.itemId;
+    const incoming=new Map((guide.sections?.[0]?.items||[]).map(item=>[item.id,item]));
+    if(!incoming.has(activeId))return false;
+    const local=state.guide.sections[0].items;
+    const prior=entry.before.sections?.[0]?.items||[];
+    const changed=new Set();
+    for(const key of new Set([...Object.keys(before),...Object.keys(after)])){
+      if(key==='layout'||SSGLiveModel.equal(before[key],after[key]))continue;
+      const [kind,id,field]=SSGLiveModel.pathOf(key);
+      if(kind==='item'&&['notes','participants','title'].includes(field))changed.add(id);
+    }
+    for(const item of local){
+      if(!changed.has(item.id)||!incoming.has(item.id))continue;
+      const remote=incoming.get(item.id);
+      const text={title:remote.title||'',notes:remote.notes||'',participants:remote.participants||''};
+      Object.assign(item,text);
+      const baseline=prior.find(row=>row.id===item.id);
+      if(baseline)Object.assign(baseline,text);
+      const card=document.querySelector('.sequence-item[data-item-id="'+CSS.escape(item.id)+'"]');
+      if(!card)continue;
+      for(const [selector,value] of [['.seq-title',text.title],['.seq-unified-input',[text.participants,text.notes].filter(Boolean).join('\n')]]){
+        const input=card.querySelector(selector);
+        if(input.value===value)continue;
+        const start=input.selectionStart,end=input.selectionEnd,direction=input.selectionDirection;
+        input.value=value;
+        if(input===focus)input.setSelectionRange(start,end,direction);
+      }
+      scheduleTakePreview(card.querySelector('.seq-unified-input'));
+    }
+    return true;
+  }
+  const takePreviews=new Set();
+  let takePreviewFrame=0;
+  function scheduleTakePreview(input){
+    takePreviews.add(input);
+    if(takePreviewFrame)return;
+    takePreviewFrame=requestAnimationFrame(()=>{
+      takePreviewFrame=0;
+      for(const target of takePreviews)if(target.isConnected)updateSequenceInputPreview(target);
+      takePreviews.clear();
+    });
+  }
+  function publishTakeInput(input,event){
+    const id=input.closest('.sequence-item')?.dataset.itemId;
+    const item=state.guide.sections?.[0]?.items?.find(item=>item.id===id);
+    if(!item)return false;
+    const entry=liveEditors.get(state.guide.id);
+    const field=input.matches('.seq-title')?'title':'notes';
+    const nativeHistory=event.inputType==='historyUndo'||event.inputType==='historyRedo';
+    const value=nativeHistory?sequenceCaps(input.value):normalizeTakeInput(input);
+    const values=field==='notes'?{notes:value,participants:''}:{title:value};
+    if(entry&&!entry.connection.editFields(Object.fromEntries(Object.entries(values)
+      .map(([key,value])=>[SSGLiveModel.fieldKey(['item',id,key]),value]))))return false;
+    Object.assign(item,values);
+    const baseline=entry?.before.sections?.[0]?.items?.find(item=>item.id===id);
+    if(baseline)Object.assign(baseline,values);
+    if(entry)scheduleIdleCheckpoint(entry,state.guide.id);
+    scheduleTakePreview(input);
+    return true;
+  }
   let composingEditorInput=null;
   function setupLivePreviewListener(){
     if(APP_CONFIG.mode==='main')openPresenterChannel();
@@ -2705,10 +2781,17 @@ function getStoredAuth(){
     const handle=function(e){
       const target=e.target;
       if(!target || !target.closest || !target.closest('#page-editor'))return;
-      if(!state.guide||e.isComposing)return;
+      if(!state.guide||e.isComposing||composingEditorInput===target&&e.type!=='compositionend')return;
       if(e.type==='input'&&target.matches('.item-song-search,.seq-media'))return;
       if(e.type==='compositionend')composingEditorInput=null;
       try{
+        if(state.guide.type==='PROGRAM_SEQUENCE'&&target.matches('.seq-unified-input,.seq-title')&&publishTakeInput(target,e)){
+          if(e.type==='compositionend'){
+            const entry=liveEditors.get(state.guide.id);
+            if(entry)editorGuideUpdate(entry,entry.connection.current());
+          }
+          return;
+        }
         if(e.type==='change'&&target.matches('.item-link,.seq-link')&&target.value.trim()){
           const card=target.closest('.item-card,.sequence-item');
           const url=target.value.trim();
@@ -2750,12 +2833,31 @@ function getStoredAuth(){
     };
     document.addEventListener('focusout',e=>{
       const picker=e.target.closest('#page-editor .song-picker,#page-editor .media-picker');
-      if(!picker||picker.contains(e.relatedTarget))return;
+      if(!e.target.matches('.seq-unified-input,.seq-title')&&(!picker||picker.contains(e.relatedTarget)))return;
       setTimeout(()=>{
         const active=liveEditors.get(state.guide?.id);
         if(active)editorGuideUpdate(active,active.connection.current());
       },0);
     },true);
+    let insertingTakeText=false;
+    function insertCanonicalTakeText(e,text){
+      const input=e.target;
+      if(insertingTakeText||!e.cancelable||e.isComposing||composingEditorInput?.isConnected||
+        !text||!input.matches('#page-editor .seq-unified-input,#page-editor .seq-title'))return;
+      const start=input.selectionStart,end=input.selectionEnd;
+      const prefix=input.value.slice(0,start), suffix=input.value.slice(end);
+      const canonical=sequenceCaps(prefix+text+suffix);
+      const insertion=canonical.slice(start,canonical.length-suffix.length);
+      if(insertion===text||prefix+insertion+suffix!==canonical)return;
+      // Use the browser's edit command to keep transformed input in native undo history.
+      insertingTakeText=true;
+      try{if(document.execCommand('insertText',false,insertion))e.preventDefault();}
+      finally{insertingTakeText=false;}
+    }
+    document.addEventListener('beforeinput',e=>{
+      if(e.inputType==='insertText')insertCanonicalTakeText(e,e.data);
+    },true);
+    document.addEventListener('paste',e=>insertCanonicalTakeText(e,e.clipboardData?.getData('text/plain')),true);
     document.addEventListener('input',handle,true);
     document.addEventListener('change',handle,true);
     document.addEventListener('compositionstart',e=>{if(e.target.closest('#page-editor'))composingEditorInput=e.target;},true);

@@ -169,13 +169,15 @@
   
   function libraryDuration(row){
     for(const value of [row.durationSeconds,row.trtSeconds,row.duration,row.trt]){
-      const seconds=Number(value);
-      if(Number.isFinite(seconds)&&seconds>0)return seconds;
+      if(typeof value==='number'||typeof value==='string'&&/^\d+(?:\.\d+)?$/.test(value.trim())){
+        const seconds=Number(value);
+        if(Number.isFinite(seconds)&&seconds>0)return seconds;
+      }
       if(typeof value!=='string')continue;
       const match=/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/.exec(value.trim());
       if(match&&Number(match[2])<60&&Number(match[3]||0)<60){
         const total=match[3]===undefined?Number(match[1])*60+Number(match[2]):Number(match[1])*3600+Number(match[2])*60+Number(match[3]);
-        if(total>0)return total;
+        if(Number.isSafeInteger(total)&&total>0)return total;
       }
     }
     return null;

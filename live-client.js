@@ -29,13 +29,15 @@
     let closed=false, busy=false, sealed='', awaiting='', ready=false, confirmed=false, blocked=false;
     let timer=null, retry=null, ackTimer=null, retryDelay=300, unsubscribe, durability=Promise.resolve(), storageFailed=false;
     let early=baseline, lastInput=-Infinity, burst=false;
-    let writing=false, nextWrite=null, retries=0, saveThrough=0;
+    let writing=false, nextWrite=null, retries=0, saveThrough=0, persistTimer=null;
     const online=()=>globalThis.navigator?.onLine!==false;
     function status() {
       onStatus(blocked?'Sync failed':recoveries.length?'Conflict':storageFailed?'Local storage unavailable':
         !online()?'Offline':!confirmed?'Reconnecting':queue.length||busy?'Syncing':'Live');
     }
     function persist() {
+      clearTimeout(persistTimer);
+      persistTimer=null;
       if(!editor) return;
       const cached=remote?{...remote,startedAt:remote.startedAt?.toMillis?.()??remote.startedAt,updatedAt:null}:null;
       if(!nextWrite){
@@ -108,6 +110,7 @@
       status();
       let failed=false;
       try {
+        if(persistTimer!==null)persist();
         await durability;
         const result=await api.commit(id,batch,uid);
         if(result.conflict){
@@ -192,6 +195,30 @@
         return;
       }
       const delta=model.changes(before,after,projection);
+      const flags={startTime:'_manualStart',endTime:'_manualEnd',trt:'_manualTrt'};
+      let values;
+      for(const key of Object.keys(delta)){
+        if(key==='layout')continue;
+        const [kind,id,field]=model.pathOf(key);
+        if(!['item','section'].includes(kind)||!flags[field])continue;
+        const flag=model.fieldKey([kind,id,flags[field]]);
+        if(Object.hasOwn(projection.fields,flag)||Object.hasOwn(delta,flag))continue;
+        values ||= model.fields(after);
+        if(Object.hasOwn(values,flag))delta[flag]={expected:'',value:values[flag]};
+      }
+      enqueue(delta);
+    }
+    function editFields(values){
+      if(closed||!editor||!ready||!projection)return false;
+      const delta={};
+      for(const [key,value] of Object.entries(values)){
+        const previous=projection.fields[key];
+        if(!model.equal(previous?.value,value))delta[key]={value,expected:previous?.version??''};
+      }
+      enqueue(delta,true);
+      return true;
+    }
+    function enqueue(delta,localized=false){
       if(!Object.keys(delta).length) return;
       const tail=queue.at(-1);
       if(tail && tail.id!==sealed && tail.sequence>saveThrough && tail.generation===projection.generation){
@@ -206,8 +233,15 @@
       const now=performance.now();
       burst=now-lastInput<200;
       lastInput=now;
-      persist();
-      projection=projected();
+      if(localized){
+        if(projection===remote)projection={...projection,fields:{...projection.fields}};
+        const id=queue.at(-1).id;
+        for(const [key,change] of Object.entries(delta))projection.fields[key]={value:change.value,version:id};
+        if(persistTimer===null)persistTimer=setTimeout(persist,32);
+      }else{
+        persist();
+        projection=projected();
+      }
       status();
       schedule();
     }
@@ -222,9 +256,11 @@
     restored.then(()=>{ready=true;if(!closed){emit();if(online())subscribe();}});
     globalThis.addEventListener?.('online',reconnect);
     globalThis.addEventListener?.('offline',reconnect);
+    const persistOnHide=()=>{if(persistTimer!==null)persist();};
+    globalThis.addEventListener?.('pagehide',persistOnHide);
 
     return {
-      edit,
+      edit,editFields,
       pending:()=>queue.length,
       retries:()=>retries,
       revision:()=>remote&&{generation:remote.generation,revision:remote.revision},
@@ -256,6 +292,7 @@
         emit();
       },
       close(){
+        persistOnHide();
         closed=true;
         unsubscribe?.();
         clearTimeout(timer);
@@ -263,6 +300,7 @@
         clearTimeout(ackTimer);
         globalThis.removeEventListener?.('online',reconnect);
         globalThis.removeEventListener?.('offline',reconnect);
+        globalThis.removeEventListener?.('pagehide',persistOnHide);
       }
     };
   }
