@@ -77,7 +77,15 @@ test('one paginated, typed migration with deployed adapter search, collisions an
     await write(destinationId,race,{title:str('arrived after inventory')});
     const approval=digest(load('plan'));
     const args=['--approve',approval,'--batch','1','--max-reads','100','--max-writes','10','--delay-ms','0'];
-    assert.throws(()=>cli('migrate',...args),error=>error.status===2);
+    assert.throws(()=>cli('migrate',...args),error=>{
+      assert.equal(error.status,2);
+      const progress=error.stderr.trim().split('\n').map(line=>JSON.parse(line));
+      assert.equal(progress[0].created,0);
+      assert.equal(progress.at(-1).created,3);
+      assert.equal(progress.at(-1).remaining,0);
+      assert.equal(progress.at(-1).collisions,1);
+      return true;
+    });
     const snapshot=load('journal');
     assert.equal(snapshot.records[race].status,'collision');
     for(const key of [media,song,lyrics])assert.deepEqual((await read(destinationId,key)).fields,(await read(sourceId,key)).fields);

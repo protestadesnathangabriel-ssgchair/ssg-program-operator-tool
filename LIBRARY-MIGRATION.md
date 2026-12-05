@@ -47,6 +47,10 @@ node "$TOOL" migrate --source "$SOURCE" --destination "$DESTINATION" \
 
 Every batch uses atomic Firestore create preconditions. The tool logs the intent to a private journal before sending it. The confirmed Firestore update timestamp is recorded only after a successful response. A collision that appears after inventory is skipped or rejected by the commit precondition. No path overwrites it. The payload cap is 8 MiB with at most 25 documents per batch. Use a smaller batch if the payload cap is reached.
 
+The migrator checks the Google access token expiry before each request and refreshes early. A Firestore HTTP 401 triggers one forced Cloud SDK refresh. A second 401 stops the command. Transient read failures can be retried twice, and every read attempt counts against the local limit. A lost connection or uncertain response during a commit stops without replaying the write. Progress reports the durable journal counts and remaining local budgets at startup, every 30 seconds, and on exit.
+
+After an authentication stop, use the original plan, digest and journal. Keep the same staging destination and approved source. Use fresh read and write limits based on both projects' quota headroom. Do not repeat the inventories just to resume.
+
 For a budget stop, review the dashboard and rerun the same command with the same approval and journal when budget is available. A pending record that is absent can be retried. A record that exists after an interrupted or ambiguous commit is marked `unattributed`, even when its fields match. Leave it for separate review. It is never treated as safely deletable. Keep the private artifact directory, restore its shell variables when reconnecting, and never run two writers against the same journal. A process killed mid-command can leave `journal.json.lock`. Remove that lock only after confirming the previous process has exited. Reuse the journal rather than deleting it.
 
 ## 3. Verify the copy

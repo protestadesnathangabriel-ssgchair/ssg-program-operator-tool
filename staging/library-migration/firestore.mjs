@@ -47,36 +47,80 @@ export class Quota {
   }
 }
 
-export function firestore(project, role, {local=false,quota,delay=250}={}) {
+function googleCredentials(project,force) {
+  try {
+    const {credential}=JSON.parse(execFileSync('gcloud',['config','config-helper',
+      '--format=json','--project='+project,...(force?['--force-auth-refresh']:[])],{
+      encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000
+    }));
+    if(typeof credential?.access_token!=='string'||!credential.access_token.trim())throw Error();
+    return {token:credential.access_token,expires:Date.parse(credential.token_expiry)};
+  } catch { throw Error('Cloud Shell could not obtain authorized Google credentials for '+project); }
+}
+
+export function firestore(project, role, {local=false,quota,delay=250,transport=fetch,
+  credentials=googleCredentials,wait=pause,now=Date.now}={}) {
   validateProject(project,role,local);
   const prefix='projects/'+project+'/databases/(default)/documents';
   const base=(local?'http://127.0.0.1:8187':'https://firestore.googleapis.com')+'/v1/'+prefix;
-  let token,expires=0;
-  async function request(path,body) {
-    if(!local&&Date.now()>=expires){
-      try {
-        token=execFileSync('gcloud',['auth','print-access-token','--project='+project],{
-          encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000
-        }).trim();
-      } catch { throw Error('Cloud Shell could not obtain authorized Google credentials for '+project); }
-      if(!token)throw Error('Empty access token');
-      expires=Date.now()+240000;
+  let cached;
+  function token(force) {
+    if(local)return 'owner';
+    if(force||!cached||now()>=cached.refreshAt){
+      const auth=credentials(project,force);
+      const refreshAt=Number.isFinite(auth.expires)?auth.expires-60000:Infinity;
+      cached={token:auth.token,refreshAt:Math.min(refreshAt,now()+240000)};
     }
-    await pause(delay);
-    const response=await fetch(base+path,{
-      method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(30000),
-      headers:{Authorization:'Bearer '+(local?'owner':token),...(body?{'Content-Type':'application/json'}:{})},
-      ...(body?{body:json(body)}:{})
-    });
-    if(response.status===404&&!body)return null;
-    if(!response.ok)throw Error('Firestore HTTP '+response.status+' for '+role);
-    return response.json();
+    return cached.token;
+  }
+
+  // Only authenticated reads can be replayed after an ambiguous transport failure.
+  // An explicit 401 rejects the request at authentication and can be retried once.
+  async function request(path,body,{readCost=0}={}) {
+    const mutation=path===':commit';
+    let refreshed=false,force=false,transient=0;
+    for(;;){
+      await wait(delay);
+      const authorization=token(force);
+      force=false;
+      if(!mutation)quota.read(readCost);
+      let response;
+      try{
+        response=await transport(base+path,{
+          method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(30000),
+          headers:{Authorization:'Bearer '+authorization,...(body?{'Content-Type':'application/json'}:{})},
+          ...(body?{body:json(body)}:{})
+        });
+        if(response.ok)return await response.json();
+      }catch{
+        if(mutation)throw Error('Firestore commit receipt uncertain for '+role+'. Preserve the existing journal before resuming.');
+        if(transient>=2)throw Error('Firestore read connection failed for '+role+'. Resume using the existing journal.');
+        await wait(500*2**transient++);
+        continue;
+      }
+      if(response.status===404&&!body)return null;
+      await response.body?.cancel().catch(()=>{});
+      if(response.status===401&&!local&&!refreshed){
+        refreshed=true;
+        force=true;
+        continue;
+      }
+      if(!mutation&&[408,429,500,502,503,504].includes(response.status)&&transient<2){
+        const retryAfter=response.headers.get('retry-after');
+        const requested=retryAfter&&(/^\d+$/.test(retryAfter)?Number(retryAfter)*1000:Date.parse(retryAfter)-now());
+        if(requested>30000)throw Error('Firestore requested a longer pause. Resume after its Retry-After interval.');
+        await wait(Math.max(requested||0,500*2**transient++));
+        continue;
+      }
+      throw Error('Firestore HTTP '+response.status+' for '+role+
+        (response.status===401?' after authentication attempts. Check the active Cloud Shell account.':
+          mutation&&response.status>=500?'. Commit outcome may be uncertain. Preserve the existing journal.':''));
+    }
   }
   const name=key=>{validateKey(key);return prefix+'/'+key;};
   return {
     async get(key) {
-      quota.read(1);
-      return request('/'+validateKey(key).map(encodeURIComponent).join('/'));
+      return request('/'+validateKey(key).map(encodeURIComponent).join('/'),undefined,{readCost:1});
     },
     async *list(collection,size,{includeFields=false}={}) {
       if(!collections.includes(collection))throw Error('Invalid collection');
@@ -84,11 +128,10 @@ export function firestore(project, role, {local=false,quota,delay=250}={}) {
       for(;;) {
         const limit=Math.min(size,quota.reads);
         if(!limit)quota.read(1);
-        quota.read(limit);
         const entries=await request(':runQuery',{structuredQuery:{
           from:[{collectionId:collection}],orderBy:[{field:{fieldPath:'__name__'},direction:'ASCENDING'}],limit,
           ...(cursor?{startAt:{values:[{referenceValue:cursor}],before:false}}:{})
-        }});
+        }},{readCost:limit});
         const docs=entries.flatMap(entry=>entry.document?[entry.document]:[]);
         quota.reads+=limit-Math.max(1,docs.length);
         for(const doc of docs){

@@ -83,8 +83,26 @@ async function main(command,args){
     }
     validateJournal(journal,plan);
     const context={destination,quota,batchSize:number(opts,'batch',10,1,25),save:()=>save(opts.journal,journal,true)};
-    if(command==='migrate')await migrate(plan,journal,{...context,source:db(opts.source,'source')});
-    else await rollback(plan,journal,context);
+    if(command==='migrate'){
+      function progress(){
+        let checkpoint;
+        try{checkpoint=read(opts.journal);}catch{
+          console.error('Migration progress unavailable. Could not read the journal.');
+          return;
+        }
+        const counts={};
+        for(const {status} of Object.values(checkpoint.records))counts[status]=(counts[status]||0)+1;
+        const examined=Object.keys(checkpoint.records).length;
+        console.error(JSON.stringify({migrationProgress:true,total:plan.create.length,created:counts.created||0,
+          remaining:plan.create.length-examined+(counts.pending||0),pending:counts.pending||0,
+          collisions:counts.collision||0,unattributed:counts.unattributed||0,
+          readBudgetLeft:quota.reads,writeBudgetLeft:quota.writes}));
+      }
+      progress();
+      const timer=setInterval(progress,30000);
+      try{await migrate(plan,journal,{...context,source:db(opts.source,'source')});}
+      finally{clearInterval(timer);progress();}
+    }else await rollback(plan,journal,context);
     const summary={};
     for(const {status} of Object.values(journal.records))summary[status]=(summary[status]||0)+1;
     console.log(JSON.stringify(summary));
