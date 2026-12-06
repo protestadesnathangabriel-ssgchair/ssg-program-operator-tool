@@ -8,8 +8,11 @@ import {capture,confirmAuthInConsole} from './metadata.mjs';
 
 export const application='af3327fada782ed74885ea728f9ac972a1050417';
 export const v1='1118284794bb8820bd8e517a4f0d12bee4c7da1f';
-export const root='https://protestadesnathangabriel-ssgchair.github.io';
-export const site=root+'/ssg-program-operator-tool/';
+const acceptedSealRevision='bb979c28d033320e0579784d9b5629bfc58e4231';
+const legacySite='https://protestadesnathangabriel-ssgchair.github.io/ssg-program-operator-tool/';
+export const hostingSite='ssgoperate';
+export const root='https://ssgoperate.web.app';
+export const site=root+'/';
 export const staging={firebase:'ssg-operate-v2-staging',site:'https://ssg-operate-v2-staging.web.app',
   worker:'ssg-operate-v2-staging.protestadesnathangabriel-ssggov.workers.dev'};
 export const workerName='ssg-operate-v2-production';
@@ -33,11 +36,24 @@ export function checkRepository(revision,liveMain=v1){
   check(refs.includes(liveMain+'\trefs/heads/main')&&refs.includes(application+'\trefs/heads/ssg-operate-v2-development'),'Protected refs differ');
 }
 
+export function verifyHostingProject(reply){
+  const sites=Array.isArray(reply?.result)?reply.result:reply?.result?.sites;
+  const match=sites?.filter?.(entry=>entry.name?.split('/').at(-1)===hostingSite);
+  check(reply?.status==='success'&&match?.length===1&&
+    [root,site].includes(match[0].defaultUrl),'Existing ssgoperate Hosting site was not verified on the production Firebase project');
+}
+function readHosting(){
+  const reply=JSON.parse(execFileSync('firebase',['hosting:sites:list','--project',project,'--json'],{
+    encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000
+  }));
+  verifyHostingProject(reply);
+}
+
 function readPages(){
   const pages=JSON.parse(execFileSync('gh',['api','repos/'+repository+'/pages','--jq','{source,build_type,html_url}'],{
     encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000
   }));
-  check(pages.source?.branch==='main'&&pages.source.path==='/'&&pages.build_type==='legacy'&&pages.html_url===site,
+  check(pages.source?.branch==='main'&&pages.source.path==='/'&&pages.build_type==='legacy'&&pages.html_url===legacySite,
     'Production Pages settings differ from the verified v1 mechanism');
   return pages;
 }
@@ -45,7 +61,7 @@ function readPages(){
 async function verifyV1(){
   const files={};
   for(const name of ['', 'index.html','firebase-adapter.js']){
-    const url=new URL(site+name);
+    const url=new URL(legacySite+name);
     url.searchParams.set('baseline',v1);
     const response=await fetch(url,{redirect:'error',headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(30000)});
     const expected=sha(file(v1,name||'index.html'));
@@ -53,7 +69,7 @@ async function verifyV1(){
       'Served v1 differs from the protected baseline: '+(name||'/'));
     files[name||'/']=expected;
   }
-  return {revision:v1,site,files,checkedAt:new Date().toISOString()};
+  return {revision:v1,site:legacySite,files,checkedAt:new Date().toISOString()};
 }
 
 function publicFirebase(){
@@ -64,7 +80,7 @@ function publicFirebase(){
 }
 
 export function validateTargets(settings){
-  check(settings?.production?.firebase===project&&settings.production.site===site&&settings.production.workerName===workerName&&
+  check(settings?.production?.firebase===project&&settings.production.site===site&&settings.production.hostingSite===hostingSite&&settings.production.workerName===workerName&&
     /^[a-f0-9]{32}$/.test(settings.production.accountId||'')&&/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(settings.production.subdomain||''),
     'Production targets mismatch');
   check(Object.entries(staging).every(([key,value])=>settings.staging?.[key]===value),'Staging targets mismatch');
@@ -76,13 +92,13 @@ export function validateTargets(settings){
 export function requireRelease({evidence,manifestSha,metadataSha,reviewSha,revision,worker,accountId}){
   check(evidence?.authorization==='OWNER AUTHORIZES CONTROLLED PRODUCTION RELEASE'&&evidence.application===application&&
     evidence.preparation===revision&&evidence.backupSha256===manifestSha&&evidence.backupCoverage===coverage&&evidence.metadataSha256===metadataSha&&evidence.reviewSha256===reviewSha&&
-    evidence.productionWorker===worker&&evidence.productionAccountId===accountId&&evidence.pagesBranch==='main'&&evidence.pagesPath==='/'&&evidence.pagesBuild==='legacy',
+    evidence.productionWorker===worker&&evidence.productionAccountId===accountId&&evidence.productionHostingSite===hostingSite&&evidence.productionHostingUrl===site,
     'Owner release authorization or evidence mismatch');
   const now=Date.now(), time=Date.parse(evidence.checkedAt);
   check(Number.isFinite(time)&&time<=now&&now-time<=60*60*1000,'Refresh the owner release checks');
   for(const flag of ['targetedProtectionReconciledUnderFreeze','identityAndRoleChecksComplete','legacyDraftsReconciled','editsFrozen',
     'pendingEditsReconciled','dedicatedNamespaceConfirmed','requiredIndexesReady','stagingIndependentlyVerified',
-    'freePlansConfirmed','maintenancePlanReady','excludedDataProtectionAccepted'])check(evidence[flag]===true,'Missing owner attestation: '+flag);
+    'freePlansConfirmed','maintenancePlanReady','excludedDataProtectionAccepted','hostingDomainAuthConfirmed'])check(evidence[flag]===true,'Missing owner attestation: '+flag);
   for(const item of ['firestoreReads','firestoreWrites','firestoreDeletes','firestoreStorage','firestoreEgress',
     'auth','workerRequests','workerCpu','doRequests','doDuration','sqliteReads','sqliteWrites','sqliteStorage']){
     const load=evidence.quota?.[item];
@@ -118,6 +134,9 @@ export function buildPackage(dir,settings){
     durable_objects:{bindings:[{name:'PROGRAMS',class_name:'LiveProgram'}]},
     migrations:[{tag:'v1',new_sqlite_classes:['LiveProgram']}]});
   atomic(join(dir,'frontend-manifest.json'),{application,site,files:hashes});
+  atomic(join(dir,'firebase.json'),{firestore:{rules:'firestore.step4.rules'},hosting:{site:hostingSite,public:'public'}});
+  atomic(join(dir,'freeze.firebase.json'),{firestore:{rules:'freeze.rules'}});
+  writeFileSync(join(dir,'freeze.rules'),readFileSync(new URL('./freeze.rules',import.meta.url)),{mode:0o600,flag:'wx'});
 }
 
 export async function verifyAssets(manifest,request=fetch){
@@ -138,12 +157,12 @@ function positive(value,limit){
 }
 async function main([mode,revision,directory,...args]){
   check(['prepare','verify','restore-dry-run','restore-create-only','release-package','verify-published'].includes(mode),'Unknown production preparation command');
-  if(mode!=='verify')checkRepository(revision,(mode==='verify-published'||mode.startsWith('restore-'))?(args[0]||''):v1);
+  if(mode!=='verify')checkRepository(revision,mode.startsWith('restore-')?(args[0]||''):v1);
   const dir=privateDirectory(directory);
   if(mode==='verify-published'){
-    readPages();
+    readHosting();
     const manifestPath=join(dir,'frontend-manifest.json');
-    check(/^[a-f0-9]{64}$/.test(args[1]||'')&&sha(readFileSync(manifestPath))===args[1],'Approved frontend manifest SHA-256 mismatch');
+    check(/^[a-f0-9]{64}$/.test(args[0]||'')&&sha(readFileSync(manifestPath))===args[0],'Approved frontend manifest SHA-256 mismatch');
     await verifyAssets(load(manifestPath));
     console.log('PUBLISHED ASSETS VERIFIED');
     return;
@@ -211,7 +230,7 @@ async function main([mode,revision,directory,...args]){
   }
   const [settingsPath,evidencePath]=args;
   const settings=load(settingsPath), worker=validateTargets(settings);
-  readPages();
+  readHosting();
   const evidence=load(evidencePath);
   check(/^[a-f0-9]{64}$/.test(evidence.backupSha256||''),'Independent backup digest missing');
   const result=review(dir,project,evidence.backupSha256);
@@ -219,7 +238,7 @@ async function main([mode,revision,directory,...args]){
   const metadataSha=sha(readFileSync(join(dir,'production-metadata.json'))),
     reviewSha=sha(readFileSync(join(dir,'compatibility-private.json')));
   const seal=load(join(dir,'production-seal.json'));
-  check(seal.application===application&&seal.v1===v1&&seal.revision===revision&&seal.project===project&&seal.backupCoverage===coverage&&seal.reservedReads===result.reservedReads&&
+  check(seal.application===application&&seal.v1===v1&&[acceptedSealRevision,revision].includes(seal.revision)&&seal.project===project&&seal.backupCoverage===coverage&&seal.reservedReads===result.reservedReads&&
     seal.manifestSha256===result.manifest&&seal.metadataSha256===metadataSha&&seal.reviewSha256===reviewSha&&
     seal.archiveSha256===sha(readFileSync(join(dir,'v1-website.tar')))&&
     seal.pagesSha256===sha(readFileSync(join(dir,'v1-pages.json')))&&

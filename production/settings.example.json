@@ -1,7 +1,8 @@
 {
   "production": {
     "firebase": "ssg-program-operator-tool",
-    "site": "https://protestadesnathangabriel-ssgchair.github.io/ssg-program-operator-tool/",
+    "site": "https://ssgoperate.web.app/",
+    "hostingSite": "ssgoperate",
     "workerName": "ssg-operate-v2-production",
     "accountId": "",
     "subdomain": ""

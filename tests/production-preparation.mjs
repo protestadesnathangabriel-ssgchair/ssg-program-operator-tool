@@ -8,14 +8,14 @@ import {runInNewContext} from 'node:vm';
 import {backup,collections,coverage,demo,encode,load,prefix,project,restore,sha,transport,verify} from '../production/backup.mjs';
 import {classify,review} from '../production/compatibility.mjs';
 import {capture} from '../production/metadata.mjs';
-import {application,buildPackage,requireRelease,site,staging,v1,validateTargets,verifyAssets} from '../production/transition.mjs';
+import {application,buildPackage,requireRelease,site,staging,v1,validateTargets,verifyAssets,verifyHostingProject} from '../production/transition.mjs';
 import {rollbackMode} from '../production/rollback.mjs';
 import {seed} from '../worker/model.mjs';
 
 const typed=stringValue=>({stringValue});
 const now='2026-01-01T00:00:00.123456Z';
 const row=(path,fields)=>({name:prefix(demo)+'/'+path,createTime:now,updateTime:now,fields});
-const settings={production:{firebase:project,site,workerName:'ssg-operate-v2-production',accountId:'a'.repeat(32),subdomain:'example'},
+const settings={production:{firebase:project,site,hostingSite:'ssgoperate',workerName:'ssg-operate-v2-production',accountId:'a'.repeat(32),subdomain:'example'},
   staging:{...staging}};
 const temp=t=>{const dir=mkdtempSync(join(tmpdir(),'ssg-prod-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));return dir;};
 
@@ -142,6 +142,14 @@ test('actual v1 adapter can replace a newer checkpoint with an older editor view
   assert.equal(rollbackMode({...safe,allPendingEditsReconciled:false}),'MAINTENANCE_AND_V2_RECOVERY');
 });
 
+test('production Hosting association requires the existing exact site',()=>{
+  const reply={status:'success',result:{sites:[{name:'projects/123/sites/ssgoperate',defaultUrl:'https://ssgoperate.web.app'}]}};
+  verifyHostingProject(reply);
+  assert.throws(()=>verifyHostingProject({status:'success',result:[]}),/not verified/);
+  reply.result.sites[0].defaultUrl='https://other.web.app';
+  assert.throws(()=>verifyHostingProject(reply),/not verified/);
+});
+
 test('production package and release evidence fail closed on target, quota, freshness and bytes',async t=>{
   const dir=temp(t);
   assert.throws(()=>validateTargets({...settings,staging:{...staging,site}},/target/));
@@ -155,6 +163,8 @@ test('production package and release evidence fail closed on target, quota, fres
     const src=name.replace(/^public\//,'');
     assert.equal(sha(readFileSync(join(dir,name))),sha(execFileSync('git',['show',application+':'+src])));
   }
+  assert.equal(load(join(dir,'firebase.json')).hosting.site,'ssgoperate');
+  assert.equal(load(join(dir,'firebase.json')).firestore.rules,'firestore.step4.rules');
   const manifest=load(join(dir,'frontend-manifest.json'));
   await verifyAssets(manifest,url=>{
     const name=decodeURIComponent(url.pathname.slice(new URL(site).pathname.length))||'index.html';
