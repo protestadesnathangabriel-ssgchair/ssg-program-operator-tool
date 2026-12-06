@@ -255,12 +255,16 @@ const fixtures = {
       el.setSelectionRange(cursor,cursor+4,'backward');
       el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste'}));
     },value);
-    assert.equal(await script.inputValue(),'ONCAM: HOST ONE\nVISIT https://example.invalid/CaseSensitive\nMAIL Test.User@example.invalid');
+    const canonical='ONCAM: HOST ONE\nVISIT https://example.invalid/CaseSensitive\nMAIL Test.User@example.invalid';
+    assert.equal(await script.inputValue(),value);
+    assert.equal(await script.evaluate(el=>getComputedStyle(el).textTransform),'none');
     assert.equal(await script.evaluate(el=>el.selectionStart),value.indexOf('CaseSensitive')+4);
     await script.focus();
     await page.keyboard.press('Control+a');
     await page.keyboard.press('Control+c');
-    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),await script.inputValue());
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),canonical);
+    await script.blur();
+    await page.waitForFunction(expected=>document.querySelector('.seq-unified-input').value===expected,canonical);
     assert(await page.locator('#sequencePreviewBody .sequence-preview-oncam').count());
     await screen('sequence-desktop');
     for(const [width,height] of viewports){

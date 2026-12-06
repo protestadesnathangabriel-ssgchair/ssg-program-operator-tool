@@ -27,7 +27,7 @@ function source(revision,path){
   return execFileSync('git',['show',revision+':'+path],{maxBuffer:32*1024*1024});
 }
 const frontend=['index.html','workspace.css','favicon.ico','favicon.png','SSG Operator Tool Logo.png','firebase-adapter.js',
-  'guide-order.js','live-config.js','live-model.js','live-client.js','live-clock.js','live-dom.js','live-worker.js','staging-diagnostics.js',
+  'guide-order.js','live-config.js','live-model.js','live-client.js','live-clock.js','live-dom.js','live-worker.js',
   'onsite-tech-view.js','program-flow-export.js','program-sequence-export.js'];
 const media=['Blue Orange Formal','Blue Spotlights','Green Lens','Light Blue Zoom Flares','Pink Lens','Sky'];
 for(const name of media)frontend.push('video-backgrounds/'+name+'.mp4','video-backgrounds/posters/'+name+'.jpg');
@@ -116,7 +116,7 @@ export async function prepare(mode,settings,revision){
     fail('Require clean ssg-operate-v2-development at the exact requested revision');
   const c=targets(JSON.parse(readFileSync(settings,'utf8'))), dir=stage(c,revision);
   console.log('Staging package',dir,revision,c.firebaseProject,c.hostingSite,c.workerName,c.origin,c.worker);
-  if(mode==='build')return;
+  if(mode==='build')return dir;
   await checkRemote(c,dir);
   cli('wrangler',['deploy','--env','staging','--config','wrangler.json','--dry-run','--outdir','bundle'],dir);
   if(mode==='deploy-firebase')cli(process.execPath,[resolve('staging/probe.mjs'),resolve(settings)],process.cwd());

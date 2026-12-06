@@ -69,7 +69,6 @@
       }else if(body.type==='delta'){
         const previous=channel.state;
         if(!previous||body.generation!==previous.generation||body.revision!==previous.revision+1){
-          root.SSGStagingTrace?.record('deltaGap',{previous:previous?.revision??null,incoming:body.revision});
           release(channel,error('unavailable','Live revision changed, reloading'),true);
           return;
         }
@@ -77,7 +76,7 @@
           startedAt:body.startedAt??previous.startedAt,
           receipts:body.client?{...previous.receipts,[body.client]:body.sequence}:previous.receipts};
       }else return;
-      for(const listener of channel.listeners)listener.next(channel.state,true,body.type);
+      for(const listener of channel.listeners)listener.next(channel.state,true);
     }
 
     async function open(channel){
@@ -90,14 +89,10 @@
         channel.handshake=setTimeout(()=>release(channel,error('unavailable','Live connection timed out'),true),12000);
         socket.onmessage=event=>{
           try{receive(channel,event.data);}
-          catch{
-            root.SSGStagingTrace?.record('messageFailed');
-            release(channel,error('unavailable','Invalid live message, reloading'),true);
-          }
+          catch{release(channel,error('unavailable','Invalid live message, reloading'),true);}
         };
         socket.onclose=async event=>{
           if(channel.closed)return;
-          root.SSGStagingTrace?.record('socketClosed',{code:event.code});
           if(!channel.ready&&event.code===1006&&navigator.onLine){
             try{await request(channel.id,'access',undefined,'GET');}
             catch(cause){release(channel,cause,true);return;}
@@ -116,7 +111,7 @@
         open(channel);
       }
       channel.listeners.add(listener);
-      if(channel.ready)queueMicrotask(()=>{if(channel.listeners.has(listener))next(channel.state,true,'snapshot');});
+      if(channel.ready)queueMicrotask(()=>{if(channel.listeners.has(listener))next(channel.state,true);});
       return ()=>{
         channel.listeners.delete(listener);
         if(!channel.listeners.size)release(channel,error('unavailable','Subscription closed'),false);

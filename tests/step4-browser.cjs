@@ -62,7 +62,9 @@ const caseRun=async(name,run)=>{
     const populatedGuide={...flowRecord,id:recoveryFlow,sections:[{id:'populated',title:'Existing Section',items:[
       {id:'existing-nested',title:'Existing Nested Cue'}
     ]}],standaloneItems:[{...flowRecord.standaloneItems[0],media:'Synthetic Legacy Film',
-      mediaUrl:base+'video-backgrounds/Sky.mp4',link:base+'video-backgrounds/Sky.mp4',_manualTrt:false}]};
+      mediaUrl:base+'video-backgrounds/Sky.mp4',link:base+'video-backgrounds/Sky.mp4',_manualTrt:false},
+      {...flowRecord.standaloneItems[1],media:'Synthetic independent selection',mediaUrl:base+'video-backgrounds/Sky.mp4',
+        link:base+'video-backgrounds/Sky.mp4?independent',_manualTrt:true}]};
     for(const record of [flowRecord,sequenceRecord,populatedGuide])await setDoc(doc(db,'guides',record.id),record);
   });
   if(process.env.SSG_STEP4_LIBRARY)await env.withSecurityRulesDisabled(async context=>{
@@ -83,7 +85,7 @@ const caseRun=async(name,run)=>{
   });
   const contexts=[],stopObservers=[];
   metrics.browserHttp={firestore:0,auth:0,worker:0};
-  async function open(account,url,clockSkew=0,mobile=false,initialUrl=appBase){
+  async function open(account,url,clockSkew=0,mobile=false){
     const context=await browser.newContext(mobile?{viewport:{width:390,height:844},isMobile:true,hasTouch:true}: {viewport:{width:1280,height:800}});
     contexts.push(context);
     await context.addInitScript(skew=>{
@@ -106,11 +108,10 @@ const caseRun=async(name,run)=>{
     page.setDefaultTimeout(18000);
     page.on('pageerror',error=>console.error('Browser error',error.stack?.split('\n').slice(0,5).join('\n')||error.message));
     page.on('console',message=>{if(message.text().startsWith('Live write rejected:'))console.error(message.text());});
-    await page.goto(initialUrl);
+    await page.goto(appBase);
     await page.getByRole('button',{name:'Continue with Google'}).waitFor();
     await page.evaluate(({email,password})=>firebase.auth().signInWithEmailAndPassword(email,password).then(()=>null),
       {email:account.email,password:passphrase});
-    assert.equal(new URL(page.url()).search,new URL(initialUrl).search,'auth preserves the loaded query');
     await page.goto(url);
     return page;
   }
@@ -150,10 +151,11 @@ const caseRun=async(name,run)=>{
         await owner.locator('#gTitle').focus();
         assert.equal(await existing.getAttribute('data-media-url'),'','clearing Guide search must clear the selected media');
       }
-      await owner.getByRole('button',{name:'Start Diagnostic Recording'}).click();
       await existing.getByRole('button',{name:'Clear selected media'}).click();
       assert.equal(await existing.locator('.item-song-search').inputValue(),'');
       assert.equal(await existing.getAttribute('data-media-url'),'');
+      assert.equal(await existing.locator('.item-link').inputValue(),'');
+      await owner.locator('[data-item-id="end"]').getByRole('button',{name:'Clear selected media'}).click();
       await owner.getByRole('button',{name:'Add Item',exact:true}).click();
       await owner.locator('.standalone-item-card .item-title').last().fill('Standalone addition');
       await owner.getByRole('button',{name:'Add Section',exact:true}).click();
@@ -165,7 +167,13 @@ const caseRun=async(name,run)=>{
       const check=async page=>{
         assert.equal(await page.locator('[data-item-id="opening"] .item-song-search').inputValue(),'');
         assert.equal(await page.locator('[data-item-id="opening"]').getAttribute('data-media-url'),'');
-        assert.deepEqual(await page.locator('.standalone-item-card .item-title').evaluateAll(nodes=>nodes.map(node=>node.value)),['Opening cue','Standalone addition']);
+        assert.equal(await page.locator('[data-item-id="opening"] .item-link').inputValue(),'');
+        const independent=page.locator('[data-item-id="end"]');
+        assert.equal(await independent.getAttribute('data-media-url'),'');
+        assert.equal(await independent.locator('.item-link').inputValue(),base+'video-backgrounds/Sky.mp4?independent');
+        assert.equal(await independent.locator('.item-trt-input').inputValue(),'1:00');
+        assert.deepEqual(await page.locator('.standalone-item-card .item-title').evaluateAll(nodes=>nodes.map(node=>node.value)),
+          ['Opening cue','Closing cue','Standalone addition']);
         assert.equal(await page.locator('.sec-title').last().inputValue(),'Added Section');
         assert.equal(await page.locator('.section-card').last().locator('.item-title').inputValue(),'Nested addition');
       };
@@ -182,63 +190,13 @@ const caseRun=async(name,run)=>{
       await check(peer);
       await owner.getByRole('button',{name:'Save Guide',exact:true}).click();
       await waiting(owner.locator('#guideSaveStatus'),'Saved');
-      const download=owner.waitForEvent('download');
-      await owner.getByRole('button',{name:'Stop and Download'}).click();
-      const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
-      const observations=JSON.parse(trace).events;
-      for(const type of ['acknowledged','sent','reconnect','syncRedraw','checkpointSaved']){
-        assert(observations.some(row=>row.type===type),type+' captured');
-      }
-      assert(observations.some(row=>row.operations?.['media-clear']));
-      assert(!/Synthetic Legacy Film|Standalone addition|Nested addition|video-backgrounds|opening|Bearer/.test(trace));
       await owner.reload();
       await waiting(editorStatus(owner),'Live');
       await check(owner);
       await Promise.all([owner.close(),peer.close(),display.close()]);
     });
-  const mobileTraceRegression=()=>caseRun('Opt-in mobile trace captures timing and composition without input content',async()=>{
-    const legacyUrl=appBase+'?ssgTrace=1';
-    const phone=await open(alice,legacyUrl,0,true,legacyUrl);
-    await phone.locator('#savedGuideList').waitFor();
-    await phone.evaluate(id=>editGuide(id),program);
-    await waiting(editorStatus(phone),'Live');
-    assert.equal(new URL(phone.url()).search,'?ssgTrace=1','editor navigation preserves the loaded query');
-    assert.equal(await phone.evaluate(()=>SSGStagingTrace.active),false,'legacy query starts no capture');
-    await phone.goto(appBase);
-    await phone.locator('#savedGuideList').waitFor();
-    await phone.evaluate(id=>editGuide(id),program);
-    await waiting(editorStatus(phone),'Live');
-    assert.equal(new URL(phone.url()).search,'');
-    const start=phone.getByRole('button',{name:'Start Diagnostic Recording'});
-    const stop=phone.getByRole('button',{name:'Stop and Download'});
-    await start.scrollIntoViewIfNeeded();
-    assert(await start.isVisible());
-    assert.equal(await stop.isVisible(),false);
-    assert.equal(await phone.evaluate(()=>SSGStagingTrace.active),false);
-    await start.tap();
-    assert(await stop.isVisible());
-    await phone.evaluate(()=>renderEditor());
-    assert(await stop.isVisible(),'recording control survives editor redraw');
-    await notes(phone).evaluate(input=>{
-      input.focus();
-      for(const type of ['compositionstart','compositionupdate','compositionend']){
-        input.dispatchEvent(new CompositionEvent(type,{bubbles:true,data:'PRIVATE-TRACE-SENTINEL'}));
-      }
-    });
-    await notes(phone).fill('private-trace-sentinel');
-    await phone.waitForTimeout(100);
-    const download=phone.waitForEvent('download');
-    await stop.tap();
-    const trace=require('node:fs').readFileSync(await (await download).path(),'utf8');
-    assert(!/private-trace-sentinel/i.test(trace));
-    const observations=JSON.parse(trace).events;
-    for(const type of ['compositionstart','compositionupdate','compositionend','input','inputDispatch','inputFrame']){
-      assert(observations.some(row=>row.type===type),type+' captured');
-    }
-    await phone.close();
-  });
   if(process.env.SSG_CRITICAL_ONLY){
-    try{await populatedGuideRegression();await mobileTraceRegression();}
+    try{await populatedGuideRegression();}
     finally{await browser.close();await env.cleanup();}
     return;
   }
@@ -287,7 +245,7 @@ const caseRun=async(name,run)=>{
         }
         const local=await input.inputValue();
         const expected=text.toUpperCase();
-        assert.equal(local,expected);
+        assert.equal(local,process.env.SSG_MOBILE_BASELINE?expected:text);
         const sent=performance.now();
         await waiting(programText(b),expected);
         const observation=await phone.evaluate(()=>({
@@ -307,7 +265,7 @@ const caseRun=async(name,run)=>{
         await phone.keyboard.insertText('aa');
         await phone.keyboard.press('Backspace');
         await phone.keyboard.press('Control+z');
-        assert((await input.inputValue()).endsWith('AA'));
+        assert((await input.inputValue()).endsWith('aa'));
         await phone.keyboard.press('ArrowLeft');
         await phone.keyboard.insertText('b');
         assert((await input.inputValue()).startsWith(before));
@@ -320,19 +278,15 @@ const caseRun=async(name,run)=>{
           if(!node.value.endsWith('ñ'))throw Error('IME text was rewritten');
           node.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'ñ'}));
         });
-        assert((await input.inputValue()).endsWith('Ñ'));
-        await input.evaluate(node=>{
-          const data=new DataTransfer();
-          data.setData('text/plain',' paste https://example.invalid/KeepCase');
-          node.setSelectionRange(node.value.length,node.value.length);
-          if(node.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}))){
-            // Synthetic events have no default insertion when the native edit command is unavailable.
-            node.setRangeText(data.getData('text/plain'),node.value.length,node.value.length,'end');
-            node.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste'}));
-          }
-        });
-        const expected=await input.inputValue();
-        assert(expected.endsWith(' PASTE https://example.invalid/KeepCase'));
+        assert((await input.inputValue()).endsWith('ñ'));
+        await phone.context().grantPermissions(['clipboard-read','clipboard-write']);
+        await phone.evaluate(()=>navigator.clipboard.writeText(' paste https://example.invalid/KeepCase Name@Example.org'));
+        await phone.keyboard.press('Control+v');
+        const native=await input.inputValue();
+        assert(native.endsWith(' paste https://example.invalid/KeepCase Name@Example.org'));
+        assert.equal(await input.evaluate(node=>getComputedStyle(node).textTransform),'none');
+        const expected=await phone.evaluate(text=>SSGSequenceWord.caps(text),native);
+        assert(expected.endsWith(' PASTE https://example.invalid/KeepCase Name@Example.org'));
         await c.waitForFunction(value=>document.querySelector('[data-item-id="take-12"] .seq-unified-input')?.value===value,expected);
       }
       await phone.close();
@@ -367,6 +321,32 @@ const caseRun=async(name,run)=>{
       await waiting(programText(b),'REVISED LINE');
       await notes(a).fill('');
       await b.waitForFunction(()=>!document.querySelector('#displayZoomContent').textContent.includes('REVISED LINE'));
+    });
+    await caseRun('Same-account separate sessions preserve focused native text during sync',async()=>{
+      const other=await open(alice,editorUrl(program));
+      try{
+        await waiting(editorStatus(other),'Live');
+        await notes(a,14).fill('aa native https://example.invalid/Keep');
+        await other.waitForFunction(()=>document.querySelectorAll('.seq-unified-input')[14].value==='AA NATIVE https://example.invalid/Keep');
+        await notes(a,14).evaluate(node=>{
+          window.focusedTake=node;
+          node.setSelectionRange(3,9,'backward');
+        });
+        await title(other,15).fill('same account peer');
+        await waiting(programText(b),'SAME ACCOUNT PEER');
+        await a.waitForFunction(()=>document.querySelectorAll('.seq-title')[15].value==='SAME ACCOUNT PEER');
+        assert.deepEqual(await notes(a,14).evaluate(node=>[node===window.focusedTake,document.activeElement===node,node.value,node.selectionStart,node.selectionEnd]),[
+          true,true,'aa native https://example.invalid/Keep',3,9
+        ]);
+        await notes(other,14).fill('peer changed the focused field');
+        await waiting(programText(b),'PEER CHANGED THE FOCUSED FIELD');
+        await a.waitForFunction(()=>state.guide.sections[0].items[14].notes==='PEER CHANGED THE FOCUSED FIELD');
+        assert.equal(await notes(a,14).inputValue(),'aa native https://example.invalid/Keep');
+        await a.evaluate(()=>saveGuideClient());
+        await waiting(a.locator('#guideSaveStatus'),'Saved');
+        await notes(a,14).blur();
+        await a.waitForFunction(()=>document.querySelectorAll('.seq-unified-input')[14].value==='PEER CHANGED THE FOCUSED FIELD');
+      }finally{await other.close();}
     });
     await caseRun('Concurrent different fields and recoverable same-field conflict',async()=>{
       await waiting(editorStatus(a),'Live');await waiting(editorStatus(c),'Live');
@@ -476,7 +456,6 @@ const caseRun=async(name,run)=>{
       await Promise.all([guideEditor.close(),guidePrompt.close(),onsite.close()]);
     });
     await populatedGuideRegression();
-    await mobileTraceRegression();
     if(process.env.SSG_STEP4_LIBRARY)await caseRun('Incoming edits preserve active IME composition',async()=>{
       await notes(a,10).evaluate(node=>{
         window.composingTake=node;
@@ -491,7 +470,7 @@ const caseRun=async(name,run)=>{
       assert.equal(await notes(a,10).evaluate(node=>node===window.composingTake&&node.selectionStart===4),true);
       await notes(a,10).evaluate(node=>node.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
       await waiting(programText(b),'COMPOSED INPUT');
-      assert.equal(await notes(a,10).inputValue(),'COMPOSED INPUT');
+      assert.equal(await notes(a,10).inputValue(),'composed input');
       await a.waitForFunction(()=>document.querySelectorAll('.seq-title')[11].value==='REMOTE DURING IME');
     });
     await caseRun('Checkpoint response race and program switching with pending edits',async()=>{
@@ -533,7 +512,7 @@ const caseRun=async(name,run)=>{
       await online(a);
       await waiting(editorStatus(a),'Live');
       await a.evaluate(()=>window.checkpointResponses[0].resolve());
-      assert.equal(await notes(a,7).inputValue(),'TYPED AFTER CHECKPOINT');
+      assert.equal((await notes(a,7).inputValue()).toUpperCase(),'TYPED AFTER CHECKPOINT');
       assert.equal(await a.evaluate(id=>state.guides.find(g=>g.id===id)._liveCheckpoint.revision,program),newer._liveCheckpoint.revision);
       assert.equal((await readPermanent())._liveCheckpoint.revision,newer._liveCheckpoint.revision);
       await a.evaluate(()=>{

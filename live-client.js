@@ -31,29 +31,6 @@
     let early=baseline, lastInput=-Infinity, burst=false;
     let writing=false, nextWrite=null, retries=0, saveThrough=0, persistTimer=null;
     const online=()=>globalThis.navigator?.onLine!==false;
-    const trace=root.SSGStagingTrace;
-    const version=value=>value===''||/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)?value:null;
-    const report=(kind,extra)=>trace?.record(kind,{pending:queue.length,revision:remote?.revision??null,...extra});
-    function reportBatch(type,batch){
-      if(!trace?.active)return;
-      const keys=Object.keys(batch.changes);
-      const counts={};
-      for(const key of keys){
-        const change=batch.changes[key];
-        const field=key==='layout'?'layout':model.pathOf(key).at(-1);
-        const name=change.deleted?'delete':
-          ['media','mediaUrl','link'].includes(field)?(change.value===''?'media-clear':'media'):field==='trt'||field==='layout'?field:'field';
-        counts[name]=(counts[name]||0)+1;
-      }
-      const expected=[...new Set(keys.map(key=>version(batch.changes[key].expected)))];
-      const layout=batch.changes.layout?.value, current=remote?.fields.layout.value;
-      const size=value=>({sections:value.sections.length,standalone:value.items.length,
-        nested:value.sections.reduce((total,section)=>total+section.items.length,0)});
-      report(type,{mutation:version(batch.id),operations:counts,expectedVersions:expected.slice(0,12),
-        omittedVersions:Math.max(0,expected.length-12),layout:layout?{
-          expectedVersion:version(batch.changes.layout.expected),before:current?size(current):null,after:size(layout)
-        }:undefined});
-    }
     function status() {
       onStatus(blocked?'Sync failed':recoveries.length?'Conflict':storageFailed?'Local storage unavailable':
         !online()?'Offline':!confirmed?'Reconnecting':queue.length||busy?'Syncing':'Live');
@@ -75,8 +52,8 @@
       while(nextWrite){
         const pending=nextWrite;
         nextWrite=null;
-        try{await store.write(key,pending.value);report('durable');}
-        catch{storageFailed=true;report('storageFailed');status();}
+        try{await store.write(key,pending.value);}
+        catch{storageFailed=true;status();}
         finally{pending.done();}
       }
       writing=false;
@@ -97,9 +74,8 @@
     }
     function accept(state) {
       if(!state) return;
-      if(remote && state.generation===remote.generation && state.revision<remote.revision){report('staleSnapshot',{incoming:state.revision});return;}
+      if(remote && state.generation===remote.generation && state.revision<remote.revision) return;
       if(remote && state.generation!==remote.generation && queue.length) {
-        report('generationChanged',{incoming:state.revision});
         recoveries.push(...queue);
         queue=[];
         persist();
@@ -107,10 +83,7 @@
       remote=state;
       const remaining=queue.filter(batch=>batch.generation!==state.generation ||
         (state.receipts[batch.client]||0)<batch.sequence);
-      if(remaining.length!==queue.length){
-        if(trace?.active)for(const batch of queue)if(!remaining.includes(batch))report('acknowledged',{mutation:version(batch.id),acknowledgedRevision:state.revision});
-        queue=remaining;persist();
-      }
+      if(remaining.length!==queue.length){queue=remaining;persist();}
       if(awaiting&&!queue.some(batch=>batch.id===awaiting)){
         awaiting='';
         clearTimeout(ackTimer);
@@ -139,18 +112,14 @@
       try {
         if(persistTimer!==null)persist();
         await durability;
-        reportBatch('sent',batch);
         const result=await api.commit(id,batch,uid);
         if(result.conflict){
-          const category=['layout','generation','receipt','deleted-record'].includes(result.conflict)?result.conflict:'field-version';
-          report('conflict',{mutation:version(batch.id),category});
           // Preserve every dependent edit. A later operation may have been based on this batch.
           recoveries.push(...queue);
           queue=[];
           awaiting='';
           persist();
         }else {
-          report('commitResult',{mutation:version(batch.id)});
           if(result.state)accept(result.state);
           if(awaiting)ackTimer=setTimeout(()=>{awaiting='';schedule();},3000);
           retryDelay=300;
@@ -158,10 +127,6 @@
       } catch(error) {
         failed=true;
         awaiting='';
-        if(trace){
-          const code=String(error?.code||'').split('/').pop();
-          report('commitFailure',{mutation:version(batch.id),category:fatal(error)?code:'transport'});
-        }
         if(fatal(error)){blocked=true;unsubscribe?.();console.warn('Live write rejected:',error.code);}
         else if(confirmed) retryLater(flush);
       } finally {
@@ -174,7 +139,7 @@
       if(closed||blocked) return;
       unsubscribe?.();
       try {
-        unsubscribe=api.subscribe(id,(state,server,frame)=>{
+        unsubscribe=api.subscribe(id,(state,server)=>{
           if(closed||blocked) return;
           if(!server){
             confirmed=false;
@@ -183,7 +148,6 @@
           }
           if(state) {
             accept(state);
-            report('serverState',{frame:frame==='delta'?'delta':'snapshot'});
             confirmed=true;
             projection=projected();
             if(editor && ready && early!==baseline){
@@ -217,7 +181,6 @@
     }
     function reconnect() {
       confirmed=false;
-      report('reconnect');
       clearTimeout(retry);
       clearTimeout(ackTimer);
       awaiting='';
@@ -274,7 +237,6 @@
       const now=performance.now();
       burst=now-lastInput<200;
       lastInput=now;
-      if(trace?.active&&!localized)reportBatch('queued',queue.at(-1));
       if(localized){
         if(projection===remote)projection={...projection,fields:{...projection.fields}};
         const id=queue.at(-1).id;
@@ -326,10 +288,7 @@
           }
         }
         if(recoveries.some(batch=>batch.sequence<=target)) throw Error('Download conflicting edits before checkpointing');
-        report('checkpointStart');
-        const saved=await api.checkpoint(id,uid);
-        report('checkpointSaved',{acknowledgedRevision:saved?._liveCheckpoint?.revision??null});
-        return saved;
+        return api.checkpoint(id,uid);
       },
       dismissConflict(){
         recoveries=[];

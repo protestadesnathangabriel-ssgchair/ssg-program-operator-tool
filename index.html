@@ -880,7 +880,6 @@ html[data-ssg-layout="phone"] .ssg-dashboard-columns{grid-template-columns:minma
 <script src="./live-model.js"></script>
 <script src="./live-config.js"></script>
 <script src="./live-worker.js"></script>
-<script src="./staging-diagnostics.js"></script>
 <script src="./live-client.js"></script>
 <script src="./live-dom.js"></script>
 <script src="./live-clock.js"></script>
@@ -1313,7 +1312,6 @@ function getStoredAuth(){
   }
 
   function showLoginGate(errorMessage){
-    window.SSGStagingTrace?.reset();
     document.body.classList.add('auth-locked');
     $('mainApp').innerHTML=`
       <div class="auth-gate">
@@ -1553,7 +1551,6 @@ function getStoredAuth(){
     if(page==='admin' && state.auth?.role!=='admin'){showToast('Administrator access is required.');return;}
     if(state.page==='tech' && page!=='tech') SSGTech.close();
     closeOperatorFollowModal();
-    if(page!=='editor'&&page!=='sequence')window.SSGStagingTrace?.stop();
     state.page=page;
     document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
     document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
@@ -1885,7 +1882,6 @@ function getStoredAuth(){
         </div>
       </div>
 
-      <div id="editorDiagnosticControls"></div>
       <button class="btn preview-toggle" type="button" aria-expanded="false" aria-controls="livePreviewBody" onclick="toggleEditorPreview(this)">Show preview</button>
       <div class="editor-workspace preview-collapsed">
         <div class="editor-pane">
@@ -1920,7 +1916,6 @@ function getStoredAuth(){
         <button class="btn" onclick="previewCurrentGuide()">Full Preview</button>
         <button class="btn" onclick="promptCurrentGuide()">Open Prompt</button>
               </div>`;
-    window.SSGStagingTrace?.mount($('editorDiagnosticControls'));
     renderSections();
     renderLivePreview();
     setupLivePreviewListener();
@@ -1982,23 +1977,28 @@ function getStoredAuth(){
     })).filter(h=>h.name);
     const sec=state.guide.sections?.[0]||{id:uid('SEC'),title:'',startTime:'',endTime:'',notes:'',items:[]};
     const previous=new Map((sec.items||[]).map(item=>[item.id,item]));
-    sec.items=Array.from(document.querySelectorAll('.sequence-item')).map((card,idx)=>({
-      ...previous.get(card.dataset.itemId),
-      id:card.dataset.itemId,
-      number:card.querySelector('.seq-number').value||String(idx),
-      title:sequenceCaps(card.querySelector('.seq-title').value||''),
-      startTime:card.querySelector('.seq-time').value||'',
-      endTime:card.querySelector('.seq-end').value,
-      _manualStart:card.dataset.manualStart==='1',
-      _manualEnd:card.dataset.manualEnd==='1',
-      trt:card.querySelector('.item-trt-input').value,
-      _manualTrt:card.dataset.manualTrt==='1',
-      media:sequenceCaps(card.querySelector('.seq-media').value||''),
-      mediaUrl:card.dataset.mediaUrl||'',
-      link:String(card.querySelector('.seq-link').value||''),
-      participants:'',
-      notes:String(card.querySelector('.seq-unified-input').value||'')
-    }));
+    sec.items=Array.from(document.querySelectorAll('.sequence-item')).map((card,idx)=>{
+      const prior=previous.get(card.dataset.itemId);
+      const title=card.querySelector('.seq-title'), notes=card.querySelector('.seq-unified-input');
+      const deferred=deferredTakeValues.has(notes);
+      return {
+        ...prior,
+        id:card.dataset.itemId,
+        number:card.querySelector('.seq-number').value||String(idx),
+        title:deferredTakeValues.has(title)?prior?.title||'':sequenceCaps(title.value),
+        startTime:card.querySelector('.seq-time').value||'',
+        endTime:card.querySelector('.seq-end').value,
+        _manualStart:card.dataset.manualStart==='1',
+        _manualEnd:card.dataset.manualEnd==='1',
+        trt:card.querySelector('.item-trt-input').value,
+        _manualTrt:card.dataset.manualTrt==='1',
+        media:sequenceCaps(card.querySelector('.seq-media').value||''),
+        mediaUrl:card.dataset.mediaUrl||'',
+        link:String(card.querySelector('.seq-link').value||''),
+        participants:deferred?prior?.participants||'':'',
+        notes:deferred?prior?.notes||'':notes.value
+      };
+    });
     state.guide.sections=[sec];
     normalizeSequenceText(state.guide);
   }
@@ -2015,7 +2015,6 @@ function getStoredAuth(){
         <span id="guideLiveStatus" class="save-status" role="status">Local draft</span>
         <button id="guideLiveRecovery" type="button" class="btn small" onclick="downloadLiveRecovery()" hidden>Download edits</button>
         <button id="guideLiveDismiss" type="button" class="btn small" onclick="dismissLiveConflict()" hidden>Discard conflict</button><button class="btn primary" onclick="saveGuideClient()">Save Sequence</button></div></div>
-      <div id="editorDiagnosticControls"></div>
       <button class="btn preview-toggle" type="button" aria-expanded="false" aria-controls="sequencePreviewBody" onclick="toggleEditorPreview(this)">Show preview</button>
       <div class="editor-workspace sequence-editor-workspace preview-collapsed">
         <div class="editor-pane">
@@ -2043,7 +2042,6 @@ function getStoredAuth(){
       </div>
       <div id="sequenceKeyboardGuideModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Program Sequence keyboard function guide" onclick="if(event.target===this)hideSequenceKeyboardGuide()"><div class="modal" style="max-width:620px"><div class="modal-head"><strong>PROGRAM SEQUENCE — KEYBOARD GUIDE</strong><button class="btn small" type="button" onclick="hideSequenceKeyboardGuide()">CLOSE</button></div><div class="modal-body" style="font-size:13px;line-height:1.6"><p><b>// ... //</b> — Toggles bold formatting for the text between the markers. The same <b>//</b> marker toggles it back off.</p><p><b>***text***</b> — Formats the text between the three-asterisk markers in red, bold, and italic.</p><p><b>***</b> on a line by itself — Toggles the existing technical-instruction formatting for following lines until toggled off with another standalone <b>***</b>.</p><p><b>TECH: text</b> — Formats that line as a technical instruction.</p><p><b>[text]</b> — Applies the existing green-highlighted host instruction formatting to the text inside brackets.</p><p><b>HOST NAME: text</b> — Uses the configured host color when the name matches a host configured above.</p><p style="color:var(--muted);font-size:11px;margin-bottom:0">These are the formatting patterns already supported by the current Program Sequence HTML. No new shortcuts are added.</p></div></div></div>
       <div class="sticky-actions"><button class="btn" onclick="previewCurrentGuide()">Full Preview</button><button class="btn" onclick="promptCurrentGuide()">Open Prompt</button><button class="btn" type="button" onclick="openSequenceWordExport()">Export to Word</button></div>`;
-    window.SSGStagingTrace?.mount($('editorDiagnosticControls'));
     renderSequenceItems();
     renderSequencePreview();
     setupSequencePreviewListener();
@@ -2271,8 +2269,6 @@ function getStoredAuth(){
     const program=state.guide?.id, item=card.dataset.itemId;
     const key=JSON.stringify([program,item]);
     const request=Symbol();
-    const trace=globalThis.SSGStagingTrace;
-    trace?.record('trtStart',{library:!!fileId,trusted:!!knownDuration,manual:card.dataset.manualTrt==='1'});
     mediaDurationRequests.set(key,request);
     const currentCard=()=>{
       if(mediaDurationRequests.get(key)!==request||!editorVisible(program))return null;
@@ -2287,30 +2283,27 @@ function getStoredAuth(){
     const cacheKey=JSON.stringify([fileId||'',url||'']);
     const apply=seconds=>{
       const active=currentCard();
-      if(!active){trace?.record('trtStale');return;}
+      if(!active)return;
       if(fileId||url)mediaDurationCache.set(cacheKey,seconds);
       if(active.dataset.manualTrt==='1'){
-        trace?.record('trtManual');
         setStatus('Manual TRT retained');
         return;
       }
       const input=active.querySelector('.item-trt-input');
       input.value=formatTrtSeconds(seconds);
       input.dispatchEvent(Object.assign(new Event('input',{bubbles:true}),{ssgAutomatic:true}));
-      trace?.record('trtApplied');
       setStatus('TRT from media');
     };
     const supplied=Number(knownDuration)||parseTrtSeconds(knownDuration);
     if(Number.isFinite(supplied)&&supplied>0){apply(supplied);mediaDurationRequests.delete(key);return;}
-    if(mediaDurationCache.has(cacheKey)){trace?.record('trtCache');apply(mediaDurationCache.get(cacheKey));mediaDurationRequests.delete(key);return;}
-    if(card.dataset.manualTrt==='1'){trace?.record('trtManual');setStatus('Manual TRT retained');mediaDurationRequests.delete(key);return;}
+    if(mediaDurationCache.has(cacheKey)){apply(mediaDurationCache.get(cacheKey));mediaDurationRequests.delete(key);return;}
+    if(card.dataset.manualTrt==='1'){setStatus('Manual TRT retained');mediaDurationRequests.delete(key);return;}
     const input=card.querySelector('.item-trt-input');
     input.value='';
     input.dispatchEvent(Object.assign(new Event('input',{bubbles:true}),{ssgAutomatic:true}));
     let source;
     try{source=url&&new URL(url,location.href); }catch{}
     if(!source||!['http:','https:'].includes(source.protocol)||['drive.google.com','docs.google.com'].includes(source.hostname)){
-      trace?.record('trtInaccessible');
       setStatus('Enter TRT manually');
       mediaDurationRequests.delete(key);
       return;
@@ -2326,7 +2319,7 @@ function getStoredAuth(){
       media.removeAttribute('src');
       media.load();
       if(Number.isFinite(seconds)&&seconds>0)apply(seconds);
-      else {trace?.record('trtMetadataUnavailable');setStatus('Enter TRT manually');}
+      else setStatus('Enter TRT manually');
       if(mediaDurationRequests.get(key)===request)mediaDurationRequests.delete(key);
     };
     const timeout=setTimeout(()=>finish(null),8000);
@@ -2630,27 +2623,16 @@ function getStoredAuth(){
   }
   function editorGuideUpdate(entry,guide){
     const id=guide.id;
-    const trace=globalThis.SSGStagingTrace;
     if(!editorVisible(id)||composingEditorInput?.isConnected||
       document.activeElement?.closest('#page-editor .song-picker,#page-editor .media-picker'))return;
     if(state.guide.type!=='PROGRAM_SEQUENCE')syncGuide();
-    const before=SSGLiveModel.fields(state.guide), after=SSGLiveModel.fields(guide);
-    if(SSGLiveModel.equal(before,after))return;
-    if(trace?.active){
-      for(const key of Object.keys(before)){
-        if(!before[key]||before[key]===after[key]||key==='layout')continue;
-        const [kind,item,field]=SSGLiveModel.pathOf(key);
-        if(kind!=='item'||field!=='trt')continue;
-        const mediaKey=SSGLiveModel.fieldKey(['item',item,'mediaUrl']);
-        trace.record('syncTrtChange',{cleared:!after[key],sameSelection:before[mediaKey]===after[mediaKey]});
-      }
-    }
+    else if(pendingSequenceMetadata)flushSequenceMetadata();
     const focus=document.activeElement;
-    if(state.guide.type==='PROGRAM_SEQUENCE'&&focus?.matches('.seq-unified-input,.seq-title')&&
-      patchSequenceText(entry,guide,before,after,focus)){
-      trace?.record('syncTextPatch',{detached:!focus.isConnected});
+    if(state.guide.type==='PROGRAM_SEQUENCE'&&focus?.matches('.seq-unified-input,.seq-title')){
+      patchSequenceText(entry,guide,focus);
       return;
     }
+    if(SSGLiveModel.equal(SSGLiveModel.fields(state.guide),SSGLiveModel.fields(guide)))return;
     const card=focus?.closest('[data-item-id],[data-section-id]');
     const identity=card?.dataset.itemId||card?.dataset.sectionId;
     const selector=focus?.id?'#'+CSS.escape(focus.id):focus?.classList[0]?'.'+CSS.escape(focus.classList[0]):null;
@@ -2663,9 +2645,7 @@ function getStoredAuth(){
     ]);
     const openDetails=new Set([...editor.querySelectorAll('details[open]')].map(detailKey));
     state.guide={...guide,updatedAt:state.guide.updatedAt,createdAt:state.guide.createdAt};
-    const start=trace&&performance.now();
     renderEditor();
-    trace?.record('syncRedraw',{detached:!!focus&&!focus.isConnected,duration:Math.round(performance.now()-start)});
     for(const details of editor.querySelectorAll('details'))if(openDetails.has(detailKey(details)))details.open=true;
     const target=identity?[...editor.querySelectorAll('[data-item-id],[data-section-id]')]
       .find(node=>(node.dataset.itemId||node.dataset.sectionId)===identity):$('page-editor');
@@ -2745,46 +2725,30 @@ function getStoredAuth(){
     return !newer;
   }
 
-  function normalizeTakeInput(input){
-    const raw=input.value, canonical=sequenceCaps(raw);
-    if(raw!==canonical){
-      const start=input.selectionStart,end=input.selectionEnd,direction=input.selectionDirection;
-      input.value=canonical;
-      if(start!==null&&end!==null)input.setSelectionRange(sequenceCaps(raw,start),sequenceCaps(raw,end),direction);
-    }
-    return canonical;
-  }
-  function patchSequenceText(entry,guide,before,after,focus){
-    const activeId=focus.closest('.sequence-item')?.dataset.itemId;
+  const deferredTakeValues=new WeakSet();
+  function patchSequenceText(entry,guide,focus){
     const incoming=new Map((guide.sections?.[0]?.items||[]).map(item=>[item.id,item]));
-    if(!incoming.has(activeId))return false;
-    const local=state.guide.sections[0].items;
-    const prior=entry.before.sections?.[0]?.items||[];
-    const changed=new Set();
-    for(const key of new Set([...Object.keys(before),...Object.keys(after)])){
-      if(key==='layout'||SSGLiveModel.equal(before[key],after[key]))continue;
-      const [kind,id,field]=SSGLiveModel.pathOf(key);
-      if(kind==='item'&&['notes','participants','title'].includes(field))changed.add(id);
-    }
-    for(const item of local){
-      if(!changed.has(item.id)||!incoming.has(item.id))continue;
+    const prior=new Map((entry.before.sections?.[0]?.items||[]).map(item=>[item.id,item]));
+    for(const item of state.guide.sections[0].items){
       const remote=incoming.get(item.id);
+      if(!remote)continue;
       const text={title:remote.title||'',notes:remote.notes||'',participants:remote.participants||''};
+      if(Object.keys(text).every(key=>(item[key]||'')===text[key]))continue;
       Object.assign(item,text);
-      const baseline=prior.find(row=>row.id===item.id);
+      const baseline=prior.get(item.id);
       if(baseline)Object.assign(baseline,text);
       const card=document.querySelector('.sequence-item[data-item-id="'+CSS.escape(item.id)+'"]');
       if(!card)continue;
       for(const [selector,value] of [['.seq-title',text.title],['.seq-unified-input',[text.participants,text.notes].filter(Boolean).join('\n')]]){
         const input=card.querySelector(selector);
         if(input.value===value)continue;
-        const start=input.selectionStart,end=input.selectionEnd,direction=input.selectionDirection;
+        if(input===focus){deferredTakeValues.add(input);continue;}
+        deferredTakeValues.delete(input);
         input.value=value;
-        if(input===focus)input.setSelectionRange(start,end,direction);
+        input.classList.remove('seq-visual-caps');
       }
       scheduleTakePreview(card.querySelector('.seq-unified-input'));
     }
-    return true;
   }
   const takePreviews=new Set();
   let takePreviewFrame=0;
@@ -2797,23 +2761,45 @@ function getStoredAuth(){
       takePreviews.clear();
     });
   }
-  function publishTakeInput(input,event){
+  function publishTakeInput(input){
     const id=input.closest('.sequence-item')?.dataset.itemId;
     const item=state.guide.sections?.[0]?.items?.find(item=>item.id===id);
     if(!item)return false;
     const entry=liveEditors.get(state.guide.id);
     const field=input.matches('.seq-title')?'title':'notes';
-    const nativeHistory=event.inputType==='historyUndo'||event.inputType==='historyRedo';
-    const value=nativeHistory?sequenceCaps(input.value):normalizeTakeInput(input);
+    deferredTakeValues.delete(input);
+    const raw=input.value;
+    const value=sequenceCaps(raw);
+    // Keep native text and edit history intact. Use a visual transform only when it
+    // matches the canonical string and leaves protected tokens and length intact.
+    input.classList.toggle('seq-visual-caps',raw!==value&&value.length===raw.length&&raw.toUpperCase()===value);
     const values=field==='notes'?{notes:value,participants:''}:{title:value};
-    if(entry&&!entry.connection.editFields(Object.fromEntries(Object.entries(values)
-      .map(([key,value])=>[SSGLiveModel.fieldKey(['item',id,key]),value]))))return false;
+    const submitted=!entry||entry.connection.editFields(Object.fromEntries(Object.entries(values)
+      .map(([key,value])=>[SSGLiveModel.fieldKey(['item',id,key]),value])));
     Object.assign(item,values);
-    const baseline=entry?.before.sections?.[0]?.items?.find(item=>item.id===id);
-    if(baseline)Object.assign(baseline,values);
-    if(entry)scheduleIdleCheckpoint(entry,state.guide.id);
+    if(submitted){
+      const baseline=entry?.before.sections?.[0]?.items?.find(item=>item.id===id);
+      if(baseline)Object.assign(baseline,values);
+      if(entry)scheduleIdleCheckpoint(entry,state.guide.id);
+    }else if(!entry.earlyInputTimer){
+      entry.earlyInputTimer=setTimeout(()=>{
+        entry.earlyInputTimer=null;
+        if(liveEditors.get(state.guide?.id)===entry)scheduleGuideAutoSave(true);
+      },0);
+    }
     scheduleTakePreview(input);
     return true;
+  }
+  let pendingSequenceMetadata=null, sequenceMetadataFrame=0;
+  function flushSequenceMetadata(){
+    cancelAnimationFrame(sequenceMetadataFrame);
+    sequenceMetadataFrame=0;
+    const target=pendingSequenceMetadata;
+    pendingSequenceMetadata=null;
+    if(!target?.isConnected||!$('page-editor')?.classList.contains('active'))return;
+    syncSequenceGuide();
+    updateSequenceInputPreview(target);
+    scheduleGuideAutoSave(true);
   }
   let composingEditorInput=null;
   function setupLivePreviewListener(){
@@ -2829,7 +2815,9 @@ function getStoredAuth(){
       if(e.type==='input'&&target.matches('.item-song-search,.seq-media'))return;
       if(e.type==='compositionend')composingEditorInput=null;
       try{
-        if(state.guide.type==='PROGRAM_SEQUENCE'&&target.matches('.seq-unified-input,.seq-title')&&publishTakeInput(target,e)){
+        if(state.guide.type==='PROGRAM_SEQUENCE'&&target.matches('.seq-unified-input,.seq-title')){
+          if(e.type==='change')return;
+          publishTakeInput(target);
           if(e.type==='compositionend'){
             const entry=liveEditors.get(state.guide.id);
             if(entry)editorGuideUpdate(entry,entry.connection.current());
@@ -2843,10 +2831,6 @@ function getStoredAuth(){
             autoFillVideoTrt(card,'',url,'',undefined,target.matches('.seq-link')?'.seq-link':'.item-link');
         }
         if(String(state.guide.type||'PROGRAM_FLOW').toUpperCase()==='PROGRAM_SEQUENCE'){
-          if(target.matches('#sTitle,#sVenue,#sCall,#sStart,#sBgm,.seq-host-name,.seq-number,.seq-time,.seq-title,.seq-media,.seq-unified-input')){
-            const old=target.value, next=sequenceCaps(old);
-            if(old!==next){const a=target.selectionStart,b=target.selectionEnd,direction=target.selectionDirection;target.value=next;if(a!==null&&b!==null)target.setSelectionRange(sequenceCaps(old,a),sequenceCaps(old,b),direction);}
-          }
           const take=target.closest('.sequence-item');
           if(take&&!e.ssgAutomatic){
             if(target.matches('.item-trt-input'))take.dataset.manualTrt=target.value?'1':'0';
@@ -2854,9 +2838,10 @@ function getStoredAuth(){
             if(target.matches('.seq-end'))take.dataset.manualEnd=target.value?'1':'0';
           }
           if(target.matches('.item-trt-input')||e.type==='change'&&target.matches('#sStart,.seq-time,.seq-end'))recalculateSequenceTimes();
-          syncSequenceGuide();
-          updateSequenceInputPreview(target);
-          scheduleGuideAutoSave(true);
+          pendingSequenceMetadata=target;
+          if(e.type==='input'&&!target.matches('.item-trt-input')){
+            if(!sequenceMetadataFrame)sequenceMetadataFrame=requestAnimationFrame(flushSequenceMetadata);
+          }else flushSequenceMetadata();
         }else{
           const card=target.closest('.item-card,.section-card');
           if(card && !e.ssgAutomatic){
@@ -2876,35 +2861,40 @@ function getStoredAuth(){
       }catch(err){console.error(err);}
     };
     document.addEventListener('focusout',e=>{
-      const picker=e.target.closest('#page-editor .song-picker,#page-editor .media-picker');
-      if(!e.target.matches('.seq-unified-input,.seq-title')&&(!picker||picker.contains(e.relatedTarget)))return;
+      const input=e.target;
+      const picker=input.closest('#page-editor .song-picker,#page-editor .media-picker');
+      const take=input.matches('#page-editor .seq-unified-input,#page-editor .seq-title');
+      if(!take&&(!picker||picker.contains(e.relatedTarget)))return;
       setTimeout(()=>{
         const active=liveEditors.get(state.guide?.id);
         if(active)editorGuideUpdate(active,active.connection.current());
+        if(!take||!input.isConnected||document.activeElement===input||composingEditorInput===input)return;
+        const id=input.closest('.sequence-item').dataset.itemId;
+        const item=state.guide?.sections?.[0]?.items?.find(row=>row.id===id);
+        if(!item)return;
+        const value=input.matches('.seq-title')?item.title:[item.participants,item.notes].filter(Boolean).join('\n');
+        if(input.value!==(value||''))input.value=value||'';
+        input.classList.remove('seq-visual-caps');
+        deferredTakeValues.delete(input);
       },0);
     },true);
-    let insertingTakeText=false;
-    function insertCanonicalTakeText(e,text){
+    document.addEventListener('copy',e=>{
       const input=e.target;
-      if(insertingTakeText||!e.cancelable||e.isComposing||composingEditorInput?.isConnected||
-        !text||!input.matches('#page-editor .seq-unified-input,#page-editor .seq-title'))return;
+      if(!input.matches?.('#page-editor .seq-unified-input,#page-editor .seq-title')||!e.clipboardData)return;
       const start=input.selectionStart,end=input.selectionEnd;
-      const prefix=input.value.slice(0,start), suffix=input.value.slice(end);
-      const canonical=sequenceCaps(prefix+text+suffix);
-      const insertion=canonical.slice(start,canonical.length-suffix.length);
-      if(insertion===text||prefix+insertion+suffix!==canonical)return;
-      // Use the browser's edit command to keep transformed input in native undo history.
-      insertingTakeText=true;
-      try{if(document.execCommand('insertText',false,insertion))e.preventDefault();}
-      finally{insertingTakeText=false;}
-    }
-    document.addEventListener('beforeinput',e=>{
-      if(e.inputType==='insertText')insertCanonicalTakeText(e,e.data);
-    },true);
-    document.addEventListener('paste',e=>insertCanonicalTakeText(e,e.clipboardData?.getData('text/plain')),true);
+      if(start===end)return;
+      const raw=input.value;
+      const copied=sequenceCaps(raw).slice(sequenceCaps(raw,start),sequenceCaps(raw,end));
+      if(copied===raw.slice(start,end))return;
+      e.clipboardData.setData('text/plain',copied);
+      e.preventDefault();
+    });
     document.addEventListener('input',handle,true);
     document.addEventListener('change',handle,true);
-    document.addEventListener('compositionstart',e=>{if(e.target.closest('#page-editor'))composingEditorInput=e.target;},true);
+    document.addEventListener('compositionstart',e=>{if(e.target.closest('#page-editor')){
+      composingEditorInput=e.target;
+      e.target.classList.remove('seq-visual-caps');
+    }},true);
     document.addEventListener('compositionend',handle,true);
   }
 
