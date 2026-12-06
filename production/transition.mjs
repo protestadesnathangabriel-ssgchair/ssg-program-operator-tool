@@ -4,7 +4,7 @@ import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {atomic,backup,load,privateDirectory,project,readCeiling,coverage,restore,sha,transport,verify} from './backup.mjs';
 import {review} from './compatibility.mjs';
-import {capture} from './metadata.mjs';
+import {capture,confirmAuthInConsole} from './metadata.mjs';
 
 export const application='af3327fada782ed74885ea728f9ac972a1050417';
 export const v1='1118284794bb8820bd8e517a4f0d12bee4c7da1f';
@@ -156,7 +156,7 @@ async function main([mode,revision,directory,...args]){
     const pagesFile=join(dir,'v1-pages.json'), servedFile=join(dir,'v1-served.json');
     atomic(pagesFile,readPages());
     atomic(servedFile,await verifyV1());
-    if(!existsSync(metadataFile))atomic(metadataFile,await capture({calls:metadataCalls}));
+    if(!existsSync(metadataFile))atomic(metadataFile,await capture({calls:metadataCalls,confirmAuth:confirmAuthInConsole}));
     const metadata=load(metadataFile);
     check(metadata.project===project&&Array.isArray(metadata.rules)&&metadata.rules.length,'Live rules backup is missing');
     const archive=join(dir,'v1-website.tar');

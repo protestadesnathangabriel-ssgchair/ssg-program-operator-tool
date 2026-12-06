@@ -186,9 +186,9 @@ test('read-only metadata masks identity secrets and pins the original project',a
     assert(url.includes('/'+project));
     if(url.includes('/releases/'))return Response.json({name:'release',rulesetName:'projects/'+project+'/rulesets/abc'});
     if(url.includes('/rulesets/'))return Response.json({name:'ruleset',source:{files:[{name:'firestore.rules',content:'rules_version = "2";'}]}});
-    if(url.includes('/indexes?'))return Response.json({indexes:[{state:'READY'}]});
+    if(new URL(url).pathname.endsWith('/indexes'))return Response.json({indexes:[{state:'READY'}]});
     if(url.includes('/fields?')){
-      assert.equal(new URL(url).searchParams.get('filter'),'indexConfig.usesAncestorConfig:false');
+      assert.equal(new URL(url).searchParams.get('filter'),'indexConfig.usesAncestorConfig=false OR ttlConfig:*');
       return Response.json({fields:[{name:'override'}]});
     }
     if(url.includes('/defaultSupportedIdpConfigs/')){
@@ -207,6 +207,7 @@ test('read-only metadata masks identity secrets and pins the original project',a
   assert.equal(methods.length,7);
   assert(methods.every(method=>method==='GET'));
   assert.equal(metadata.identity.googleEnabled,true);
+  assert.equal(metadata.identity.source,'identity-toolkit-api');
   assert(!JSON.stringify(metadata).includes('synthetic-ignored'));
 });
 
@@ -217,6 +218,41 @@ test('metadata HTTP 400 identifies the endpoint without exposing the provider re
     if(url.includes('/fields?'))return Response.json({error:{message:sensitive}},{status:400});
     return Response.json({});
   }}),{message:'Read-only configuration metadata request failed at Firestore fields with HTTP 400'});
+});
+
+test('metadata fallback records owner confirmation only for Auth HTTP 403',async()=>{
+  const confirmation={project,ownerConfirmed:true,googleEnabled:true,authorizedDomains:['example.invalid'],
+    anonymousEnabled:false,emailEnabled:null,passwordRequired:null,allowDuplicateEmails:false,mfaState:null,secret:'ignore'};
+  const run=(path,status,settings)=>{
+    let confirms=0;
+    const result=capture({calls:8,authToken:()=> 'synthetic',confirmAuth:async()=>{confirms++;return settings;},
+      request:async url=>{
+        if(url.includes(path))return Response.json({error:'private error body'},{status});
+        if(url.includes('/releases/'))return Response.json({rulesetName:'projects/'+project+'/rulesets/abc'});
+        if(url.includes('/config?'))return Response.json({});
+        return Response.json({name:'projects/'+project+'/databases/(default)'});
+      }});
+    return {result,confirms:()=>confirms};
+  };
+  for(const endpoint of ['/config?','/defaultSupportedIdpConfigs/']){
+    const denied=run(endpoint,403,confirmation);
+    const {identity}=await denied.result;
+    assert.equal(denied.confirms(),1);
+    assert.equal(identity.source,'owner-confirmed-firebase-console');
+    assert.equal(identity.googleEnabled,true);
+    assert.deepEqual(identity.authorizedDomains,['example.invalid']);
+    assert.equal(identity.emailEnabled,null);
+    assert(!Object.hasOwn(identity,'secret'));
+  }
+  const invalid=run('/config?',403,{...confirmation,ownerConfirmed:false});
+  await assert.rejects(invalid.result,/Invalid owner-confirmed|invalid owner-confirmed/);
+  const wrongProject=run('/config?',403,{...confirmation,project:'another-project'});
+  await assert.rejects(wrongProject.result,/invalid owner-confirmed/);
+  for(const [path,status] of [['/indexes',403],['/config?',400]]){
+    const denied=run(path,status,confirmation);
+    await assert.rejects(denied.result,new RegExp('HTTP '+status));
+    assert.equal(denied.confirms(),0);
+  }
 });
 
 test('isolated Firestore REST backup and create-only recovery restrict coverage and preserve typed values',
