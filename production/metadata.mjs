@@ -1,0 +1,63 @@
+import {execFileSync} from 'node:child_process';
+import {project} from './backup.mjs';
+
+export async function capture({calls,request=fetch,authToken}){
+  let cached;
+  async function get(host,path){
+    let refreshed=false;
+    for(let attempt=0;attempt<3;attempt++){
+      if(calls--<=0)throw Error('Metadata request budget exhausted');
+      cached ||= authToken?.(refreshed)||execFileSync('gcloud',['config','config-helper','--project='+project,'--format=json',
+        ...(refreshed?['--force-auth-refresh']:[])],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000});
+      const authorization=cached.trim().startsWith('{')?JSON.parse(cached).credential?.access_token:cached;
+      if(!authorization)throw Error('Configuration read authorization unavailable');
+      const res=await request('https://'+host+path,{redirect:'error',signal:AbortSignal.timeout(30000),
+        headers:{Authorization:'Bearer '+authorization}});
+      if(res.ok)return res.json();
+      await res.body?.cancel().catch(()=>{});
+      if(res.status===401&&!refreshed){cached=null;refreshed=true;continue;}
+      if([429,500,502,503,504].includes(res.status)&&attempt<2){
+        const header=res.headers.get('Retry-After');
+        const pause=header?(/^\d+$/.test(header)?Number(header)*1000:Date.parse(header)-Date.now()):0;
+        if(pause>30000)throw Error('Metadata provider requested a longer pause');
+        await new Promise(resolve=>setTimeout(resolve,Math.max(pause||0,500*2**attempt)));
+        continue;
+      }
+      throw Error('Read-only configuration metadata request failed with HTTP '+res.status);
+    }
+    throw Error('Metadata retry budget exhausted');
+  }
+  async function pages(path,field,filter){
+    const results=[];
+    let cursor;
+    do{
+      const query=new URLSearchParams({pageSize:'50',...(filter?{filter}:{}),...(cursor?{pageToken:cursor}:{})});
+      const page=await get('firestore.googleapis.com',path+'?'+query);
+      results.push(...(page[field]||[]));
+      if(cursor&&page.nextPageToken===cursor)throw Error('Metadata pagination stalled');
+      cursor=page.nextPageToken;
+    }while(cursor);
+    return results;
+  }
+  const ruleHost='firebaserules.googleapis.com', base='/v1/projects/'+project+'/databases/(default)';
+  const release=await get(ruleHost,'/v1/projects/'+project+'/releases/cloud.firestore');
+  if(!new RegExp('^projects/'+project+'/rulesets/[A-Za-z0-9_-]+$').test(release.rulesetName))
+    throw Error('Production ruleset target mismatch');
+  const rules=await get(ruleHost,'/v1/'+release.rulesetName);
+  const indexes=await pages(base+'/collectionGroups/-/indexes','indexes');
+  const fields=await pages(base+'/collectionGroups/-/fields','fields','indexConfig.usesAncestorConfig=false');
+  const auth=await get('identitytoolkit.googleapis.com','/admin/v2/projects/'+project+'/config?'+new URLSearchParams({
+    fields:'name,authorizedDomains,signIn(allowDuplicateEmails,anonymous(enabled),email(enabled,passwordRequired)),mfa(state)'
+  }));
+  const google=await get('identitytoolkit.googleapis.com','/admin/v2/projects/'+project+
+    '/defaultSupportedIdpConfigs/google.com?fields=enabled');
+  // Retain only fields necessary for recovery, even if the server ignores its field mask.
+  const identity={authorizedDomains:auth.authorizedDomains||[],googleEnabled:google.enabled===true,
+    anonymousEnabled:auth.signIn?.anonymous?.enabled===true,emailEnabled:auth.signIn?.email?.enabled===true,
+    passwordRequired:auth.signIn?.email?.passwordRequired===true,allowDuplicateEmails:auth.signIn?.allowDuplicateEmails===true,
+    mfaState:auth.mfa?.state??null};
+  const database=await get('firestore.googleapis.com',base);
+  if(database.name!=='projects/'+project+'/databases/(default)')throw Error('Production database target mismatch');
+  return {project,capturedAt:new Date().toISOString(),ruleRelease:release.name,ruleset:rules.name,rules:rules.source?.files,
+    indexes,fields,identity,location:database.locationId};
+}

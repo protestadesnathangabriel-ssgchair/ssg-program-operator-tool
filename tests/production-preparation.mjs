@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {runInNewContext} from 'node:vm';
+import {backup,demo,encode,load,prefix,project,restore,sha,transport,verify} from '../production/backup.mjs';
+import {classify,review} from '../production/compatibility.mjs';
+import {capture} from '../production/metadata.mjs';
+import {application,buildPackage,requireRelease,site,staging,v1,validateTargets,verifyAssets} from '../production/transition.mjs';
+import {rollbackMode} from '../production/rollback.mjs';
+import {seed} from '../worker/model.mjs';
+
+const typed=stringValue=>({stringValue});
+const now='2026-01-01T00:00:00.123456Z';
+const row=(path,fields)=>({name:prefix(demo)+'/'+path,createTime:now,updateTime:now,fields});
+const settings={production:{firebase:project,site,workerName:'ssg-operate-v2-production',accountId:'a'.repeat(32),subdomain:'example'},
+  staging:{...staging}};
+const temp=t=>{const dir=mkdtempSync(join(tmpdir(),'ssg-prod-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));return dir;};
+
+test('recursive typed backup resumes at a page cursor and verifies immutable content',async t=>{
+  const dir=temp(t);
+  const existing=row('guides/v1',{title:typed('Synthetic'),large:{integerValue:'9223372036854775807'},
+    minusZero:{doubleValue:-0},point:{geoPointValue:{latitude:1,longitude:2}},bytes:{bytesValue:'AQID'},
+    ref:{referenceValue:prefix(demo)+'/guides/v1'},timestamp:{timestampValue:now}});
+  const child=row('guides/deleted-parent/children/nested',{value:typed('preserved')});
+  let repeat=-1, interrupted=true;
+  const request=async(path,body)=>{
+    if(path===':listCollectionIds')return {collectionIds:['guides']};
+    if(path==='/guides?pageSize=2&showMissing=true'){
+      repeat++;
+      return {documents:[existing,{name:prefix(demo)+'/guides/deleted-parent'}],nextPageToken:'page2'};
+    }
+    if(path==='/guides/deleted-parent:listCollectionIds'){
+      if(interrupted)throw Error('budget stop');
+      return {collectionIds:['children']};
+    }
+    if(path==='/guides/deleted-parent/children?pageSize=2&showMissing=true')return {documents:[child]};
+    if(path.includes(':listCollectionIds'))return {};
+    if(path==='/guides?pageSize=2&showMissing=true&pageToken=page2')return {};
+    assert.fail(path);
+  };
+  await assert.rejects(backup({dir,projectId:demo,request,pageSize:2}),/budget stop/);
+  assert.equal(load(join(dir,'checkpoint.json')).documents,1);
+  interrupted=false;
+  const {manifest,digest}=await backup({dir,projectId:demo,request,pageSize:2});
+  assert.equal(repeat,0);
+  assert.equal(manifest.documents,2);
+  assert.equal(manifest.missingParents,1);
+  assert(Object.is(load(join(dir,manifest.pages[0].file))[0].fields.minusZero.doubleValue,-0));
+  assert.deepEqual(load(join(dir,manifest.pages[1].file))[0],child);
+  const writes=[];
+  const restoreRequest=async(path,payload)=>{
+    if(path===':commit'){writes.push(payload.writes[0]);return {};}
+    return path==='/guides/v1'?{updateTime:'newer'}:null;
+  };
+  const opts={dir,source:demo,target:demo,expected:digest,request:restoreRequest};
+  assert.deepEqual(await restore(opts),{existing:1,missing:1,created:0,remaining:1});
+  await restore({...opts,apply:true,maxWrites:1});
+  assert.equal(writes.length,1);
+  assert.deepEqual(writes[0].currentDocument,{exists:false});
+  assert.equal(writes[0].update.name,child.name);
+  await assert.rejects(restore({...opts,target:project}),/original project/);
+  writeFileSync(join(dir,manifest.pages[1].file),'[]');
+  assert.throws(()=>verify(dir,demo,digest),/checksum mismatch/);
+});
+
+test('read-only transport refreshes once, budgets retries and rejects a commit by default',async()=>{
+  let failures=0;
+  const credentials=[];
+  const q=transport(project,{reads:3,calls:3,credentials:(_,force)=>{
+    credentials.push(force);return {value:'synthetic-only',expires:Date.now()+600000};
+  },wait:async()=>{},fetcher:async()=>++failures===1?new Response('',{status:401}):Response.json({documents:[]})});
+  await q('/guides',undefined,1);
+  assert.deepEqual(credentials,[false,true]);
+  await assert.rejects(q(':commit',{writes:[]}),/cannot commit/);
+  await assert.rejects(q('/guides',undefined,2),/Budget exhausted/);
+});
+
+test('legacy IDs, ownership, formats and explicit incompatibilities pass through the real Worker validator',()=>{
+  const guide={id:'Flow_v1',title:'Old Flow',ownerUsername:'SSG OFFICER',visibility:'PUBLIC',
+    sections:[{id:'SEC_a',title:'A',items:[{id:'ITM_a',title:'Cue',trt:'2:00'}]}],standaloneItems:[],entryOrder:['section:SEC_a']};
+  const value=input=>Array.isArray(input)?{arrayValue:{values:input.map(value)}}:
+    typeof input==='object'?{mapValue:{fields:Object.fromEntries(Object.entries(input).map(([key,child])=>[key,value(child)]))}}:typed(input);
+  const fields=value(guide).mapValue.fields;
+  assert.deepEqual(classify(row('guides/Flow_v1',fields),demo).map(r=>r.category),['guide-seed-compatible','legacy-flow-missing-type']);
+  assert.equal(classify(row('guides/Flow_v1',{...fields,createdAt:{timestampValue:now}}),demo)[0].category,'checkpoint-would-convert-field-type');
+  assert.equal(classify(row('guides/Flow_v1',{...fields,_liveCheckpoint:{mapValue:{fields:{}}}}),demo)[0].blocking,true);
+  assert.equal(classify(row('users/admin',{role:typed('Admin')}),demo)[0].blocking,true);
+  assert.equal(classify(row('songLibrary/old',{name:typed('Café'),searchTerms:{arrayValue:{values:[typed('café')]}}}),demo)[0].blocking,false);
+  const sequence={id:'SEQ_v1',type:'PROGRAM_SEQUENCE',title:'Old Sequence',sections:[{id:'SEC_seq',title:'TAKE',items:[{id:'ITM_seq',notes:'Old script'}]}]};
+  assert.equal(classify(row('guides/SEQ_v1',value(sequence).mapValue.fields),demo)[0].category,'guide-seed-compatible');
+  const recovered=SSGLiveModel.guide(seed(guide,guide.id),guide);
+  assert.equal(recovered.id,guide.id);
+  assert.equal(recovered.ownerUsername,guide.ownerUsername);
+  assert.equal(recovered.sections[0].items[0].trt,'2:00');
+});
+
+test('actual v1 adapter can replace a newer checkpoint with an older editor view',async()=>{
+  const original=execFileSync('git',['show',v1+':firebase-adapter.js'],{encoding:'utf8'});
+  let saved={id:'v1',title:'Newer V2',type:'PROGRAM_FLOW',_liveCheckpoint:{revision:7},sections:[]};
+  const auth=()=>({currentUser:{uid:'synthetic',email:'test@example.invalid'},onAuthStateChanged:cb=>cb()});
+  auth.GoogleAuthProvider=class {setCustomParameters(){}};
+  const firestore=()=>({collection:name=>({doc:()=>({
+    get:async()=>({exists:true,id:'v1',data:()=>name==='users'?{role:'officer'}:saved}),
+    set:async value=>{saved=structuredClone(value);}
+  })})});
+  const context={window:{},firebase:{apps:[{}],auth,firestore},crypto,console};
+  runInNewContext(original,context);
+  const invoke=(method,args)=>new Promise((resolve,reject)=>context.window.google.script.run
+    .withSuccessHandler(resolve).withFailureHandler(reject).apiCall(method,args));
+  assert.equal((await invoke('getGuide',['v1'])).title,'Newer V2');
+  await invoke('saveGuide',[{id:'v1',title:'Stale V1 editor view',sections:[]}]);
+  assert.equal(saved._liveCheckpoint,undefined);
+  assert.equal(saved.title,'Stale V1 editor view');
+  const safe={v2TouchedProduction:false,allV2ClientsQuiesced:true,allPendingEditsReconciled:true,v1ArtifactVerified:true,
+    originalRulesVerified:true,originalIndexesVerified:true};
+  assert.equal(rollbackMode(safe),'V1_REVERT_PERMITTED');
+  assert.equal(rollbackMode({...safe,v2TouchedProduction:true}),'MAINTENANCE_AND_V2_RECOVERY');
+  assert.equal(rollbackMode({...safe,allPendingEditsReconciled:false}),'MAINTENANCE_AND_V2_RECOVERY');
+});
+
+test('production package and release evidence fail closed on target, quota, freshness and bytes',async t=>{
+  const dir=temp(t);
+  assert.throws(()=>validateTargets({...settings,staging:{...staging,site}},/target/));
+  buildPackage(dir,settings);
+  const wrangler=load(join(dir,'wrangler.json'));
+  assert.equal(wrangler.vars.FIREBASE_PROJECT,project);
+  assert.equal(wrangler.vars.FRONTEND_ORIGIN,new URL(site).origin);
+  assert.equal(wrangler.name,'ssg-operate-v2-production');
+  assert.equal(wrangler.migrations[0].new_sqlite_classes[0],'LiveProgram');
+  for(const name of ['worker/index.mjs','live-model.js','public/index.html','public/firebase-adapter.js']){
+    const src=name.replace(/^public\//,'');
+    assert.equal(sha(readFileSync(join(dir,name))),sha(execFileSync('git',['show',application+':'+src])));
+  }
+  const manifest=load(join(dir,'frontend-manifest.json'));
+  await verifyAssets(manifest,url=>{
+    const name=decodeURIComponent(url.pathname.slice(new URL(site).pathname.length))||'index.html';
+    return new Response(readFileSync(join(dir,'public',name)));
+  });
+  await assert.rejects(verifyAssets(manifest,()=>new Response('stale')),/asset mismatch/);
+  const evidence=load(new URL('../production/release-evidence.example.json',import.meta.url));
+  for(const key of Object.keys(evidence))if(evidence[key]===false)evidence[key]=true;
+  for(const key of Object.keys(evidence.quota))evidence.quota[key]={usedPercent:20,projectedPercent:50};
+  const revision='a'.repeat(40), manifestSha='b'.repeat(64), metadataSha='c'.repeat(64), reviewSha='d'.repeat(64);
+  const worker=validateTargets(settings), accountId=settings.production.accountId;
+  Object.assign(evidence,{authorization:'OWNER AUTHORIZES CONTROLLED PRODUCTION RELEASE',preparation:revision,
+    backupSha256:manifestSha,metadataSha256:metadataSha,reviewSha256:reviewSha,productionWorker:worker,
+    productionAccountId:accountId,checkedAt:new Date().toISOString()});
+  const opts={evidence,revision,manifestSha,metadataSha,reviewSha,worker,accountId};
+  requireRelease(opts);
+  assert.throws(()=>requireRelease({...opts,evidence:{...evidence,editsFrozen:false}}),/editsFrozen/);
+  assert.throws(()=>requireRelease({...opts,evidence:{...evidence,checkedAt:now}}),/Refresh/);
+  evidence.quota.firestoreReads.projectedPercent=80;
+  assert.throws(()=>requireRelease(opts),/firestoreReads/);
+});
+
+test('read-only metadata masks identity secrets and pins the original project',async()=>{
+  const methods=[];
+  const metadata=await capture({calls:8,authToken:()=> 'synthetic-only',request:async(url,options)=>{
+    methods.push(options.method||'GET');
+    assert(url.includes('/'+project));
+    if(url.includes('/releases/'))return Response.json({name:'release',rulesetName:'projects/'+project+'/rulesets/abc'});
+    if(url.includes('/rulesets/'))return Response.json({name:'ruleset',source:{files:[{name:'firestore.rules',content:'rules_version = "2";'}]}});
+    if(url.includes('/indexes?'))return Response.json({indexes:[{state:'READY'}]});
+    if(url.includes('/fields?'))return Response.json({fields:[{name:'override'}]});
+    if(url.includes('/defaultSupportedIdpConfigs/'))return Response.json({enabled:true,clientSecret:'synthetic-ignored'});
+    if(url.includes('/config?'))return Response.json({authorizedDomains:['example.invalid'],signIn:{anonymous:{enabled:true}},other:'synthetic-ignored'});
+    return Response.json({name:'projects/'+project+'/databases/(default)',locationId:'sample'});
+  }});
+  assert.equal(methods.length,7);
+  assert(methods.every(method=>method==='GET'));
+  assert.equal(metadata.identity.googleEnabled,true);
+  assert(!JSON.stringify(metadata).includes('synthetic-ignored'));
+});
+
+test('isolated Firestore REST backup and create-only recovery preserve nested paths and typed values',
+  {skip:process.env.SSG_PRODUCTION_EMULATOR!=='1'},async t=>{
+  const dir=temp(t), request=transport(demo,{local:true,reads:2500,calls:2500});
+  const cohort='fixture_'+crypto.randomUUID().replaceAll('-','');
+  const key=cohort+'/missing/children/doc';
+  const name=prefix(demo)+'/'+key;
+  const fields={big:{integerValue:'9223372036854775807'},time:{timestampValue:now},bytes:{bytesValue:'YWJj'},
+    label:typed('Legacy synthetic'),reference:{referenceValue:prefix(demo)+'/'+cohort+'/missing'}};
+  await request(':commit',{writes:[{update:{name,fields},currentDocument:{exists:false}}]},0,true);
+  const result=await backup({dir,projectId:demo,request,pageSize:8});
+  assert(result.manifest.missingParents>=1);
+  const found=result.manifest.pages.flatMap(page=>load(join(dir,page.file))).find(doc=>doc.name===name);
+  assert.deepEqual(found.fields,fields);
+  await request(':commit',{writes:[{delete:name,currentDocument:{updateTime:found.updateTime}}]},0,true);
+  const restoreOptions={dir,source:demo,target:demo,expected:result.digest,request};
+  assert.equal((await restore(restoreOptions)).missing,1);
+  assert.equal(await request('/'+key,undefined,1),null);
+  assert.equal((await restore({...restoreOptions,apply:true,maxWrites:1})).created,1);
+  assert.deepEqual((await request('/'+key,undefined,1)).fields,fields);
+  await request(':commit',{writes:[{update:{name,fields:{...fields,label:typed('Newer permanent edit')}}}]},0,true);
+  assert.equal((await restore({...restoreOptions,apply:true,maxWrites:1})).created,0);
+  assert.equal((await request('/'+key,undefined,1)).fields.label.stringValue,'Newer permanent edit');
+});
+
+test('maintenance rules stop client edits while a synthetic recovery principal can inspect records',
+  {skip:process.env.SSG_PRODUCTION_EMULATOR!=='1'},async()=>{
+  const {createRequire}=await import('node:module');
+  const require=createRequire(import.meta.url);
+  const {initializeTestEnvironment,assertFails}=require('@firebase/rules-unit-testing');
+  const {doc,getDoc,setDoc}=require('firebase/firestore');
+  const env=await initializeTestEnvironment({projectId:'demo-ssg-preparation-freeze',
+    firestore:{host:'127.0.0.1',port:8187,rules:readFileSync(new URL('../production/freeze.rules',import.meta.url),'utf8')}});
+  try{
+    await env.withSecurityRulesDisabled(async context=>{
+      await setDoc(doc(context.firestore(),'guides','synthetic'),{title:'Preserve this checkpoint'});
+    });
+    const officer=env.authenticatedContext('synthetic-officer').firestore();
+    await assertFails(setDoc(doc(officer,'guides','synthetic'),{title:'Stale edit'}));
+    await assertFails(getDoc(doc(officer,'guides','synthetic')));
+    await env.withSecurityRulesDisabled(async context=>{
+      assert.equal((await getDoc(doc(context.firestore(),'guides','synthetic'))).data().title,'Preserve this checkpoint');
+    });
+  }finally{await env.cleanup();}
+});
