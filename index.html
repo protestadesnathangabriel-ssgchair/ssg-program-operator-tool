@@ -1121,20 +1121,32 @@ function getStoredAuth(){
     return g;
   }
 
-  function recalculateEditorTimes(){
+  function recalculateEditorTimes(localized=false){
     const root=$('sectionsRoot');
     if(!root)return;
-    let cursor=parseClockSeconds($('gStart')?.value);
+    let cursor=parseClockSeconds(guideValue($('gStart')));
+    const changes=[];
+    function writeTime(card,input,field,value){
+      setGuideValue(input,value);
+      if(!localized)return;
+      const kind=card.dataset.itemId?'item':'section', id=card.dataset.itemId||card.dataset.sectionId;
+      const row=guideRecord(state.guide,kind,id);
+      if(!row||row[field]===value)return;
+      const [flag]=guideFlags[field];
+      row[field]=value;
+      row[flag]=false;
+      changes.push({kind,id,field,value,flag});
+    }
     function scheduleItem(card){
       const start=card.querySelector('.item-start');
       const end=card.querySelector('.item-end');
-      if(card.dataset.manualStart==='1') cursor=parseClockSeconds(start.value);
-      else start.value=formatClockSeconds(cursor);
+      if(card.dataset.manualStart==='1') cursor=parseClockSeconds(guideValue(start));
+      else writeTime(card,start,'startTime',formatClockSeconds(cursor));
       const duration=parseTrtSeconds(card.querySelector('.item-trt-input').value);
-      if(card.dataset.manualEnd==='1') cursor=parseClockSeconds(end.value);
+      if(card.dataset.manualEnd==='1') cursor=parseClockSeconds(guideValue(end));
       else {
         cursor=cursor===null||duration===null?null:cursor+duration;
-        end.value=formatClockSeconds(cursor);
+        writeTime(card,end,'endTime',formatClockSeconds(cursor));
       }
     }
     for(const entry of root.children){
@@ -1144,14 +1156,15 @@ function getStoredAuth(){
       }
       const start=entry.querySelector('.sec-start');
       const end=entry.querySelector('.sec-end');
-      if(entry.dataset.manualStart==='1') cursor=parseClockSeconds(start.value);
-      else start.value=formatClockSeconds(cursor);
+      if(entry.dataset.manualStart==='1') cursor=parseClockSeconds(guideValue(start));
+      else writeTime(entry,start,'startTime',formatClockSeconds(cursor));
       entry.querySelectorAll('.item-card').forEach(scheduleItem);
-      if(entry.dataset.manualEnd==='1') cursor=parseClockSeconds(end.value);
-      else end.value=entry.querySelector('.item-card')?formatClockSeconds(cursor):'';
+      if(entry.dataset.manualEnd==='1') cursor=parseClockSeconds(guideValue(end));
+      else writeTime(entry,end,'endTime',entry.querySelector('.item-card')?formatClockSeconds(cursor):'');
     }
-    syncGuide();
-    renderLivePreview();
+    if(!localized)syncGuide();
+    if(!matchMedia('(max-width: 980px)').matches||!$('livePreviewBody')?.closest('.preview-collapsed'))renderLivePreview();
+    return changes;
   }
 
   const PRESENTER_CHANNEL_NAME = 'SSG_PROGRAM_FLOW_PRESENTER_V2';
@@ -1858,6 +1871,7 @@ function getStoredAuth(){
 
   function toggleEditorPreview(button){
     const collapsed=button.nextElementSibling.classList.toggle('preview-collapsed');
+    if(!collapsed&&state.guide?.type!=='PROGRAM_SEQUENCE')renderLivePreview();
     button.setAttribute('aria-expanded',String(!collapsed));
     button.textContent=collapsed?'Show preview':'Hide preview';
     if(!collapsed){
@@ -2328,15 +2342,162 @@ function getStoredAuth(){
     media.src=source.href;
   }
 
+  const guideInputs={
+    program:{gTitle:'title',gDate:'eventDate',gCall:'organizersCallTime',gStart:'formalStart',gBgm:'mainBgm',gFile:'fileLink'},
+    section:{'sec-number':'number','sec-title':'title','sec-start':'startTime','sec-end':'endTime','sec-notes':'notes','sec-color':'color','sec-hex':'color'},
+    item:{'item-number':'number','item-title':'title','item-start':'startTime','item-end':'endTime','item-trt-input':'trt',
+      'item-color':'color','item-link':'link','item-participants':'participants','item-notes':'notes'}
+  };
+  const guideFlags={number:['manualNumber','manualNumber'],startTime:['_manualStart','manualStart'],
+    endTime:['_manualEnd','manualEnd'],trt:['_manualTrt','manualTrt']};
+  const deferredGuideValues=new WeakMap();
+  const guideValue=input=>input?(deferredGuideValues.get(input)??input.value):'';
+  function setGuideValue(input,value){
+    if(input.value===value&&!deferredGuideValues.has(input))return;
+    if(input===document.activeElement)deferredGuideValues.set(input,value);
+    else{
+      deferredGuideValues.delete(input);
+      if(input.value!==value)input.value=value;
+    }
+  }
+
+  function guideRecord(guide,kind,id){
+    if(kind==='program')return guide;
+    if(kind==='section')return guide.sections?.find(section=>section.id===id);
+    return guide.standaloneItems?.find(item=>item.id===id)||
+      guide.sections?.find(section=>section.items.some(item=>item.id===id))?.items.find(item=>item.id===id);
+  }
+
+  function publishGuideInput(input,event){
+    const card=input.closest('.item-card,.section-card');
+    const kind=card?(card.dataset.itemId?'item':'section'):'program';
+    const key=kind==='program'?input.id:Object.keys(guideInputs[kind]).find(name=>input.classList.contains(name));
+    const field=guideInputs[kind][key];
+    if(!field)return;
+    // The section color swatch's existing change handler owns hex validation.
+    if(key==='sec-hex')return;
+    if(event.type==='change'&&deferredGuideValues.has(input))return;
+    deferredGuideValues.delete(input);
+    const id=card?.dataset.itemId||card?.dataset.sectionId;
+    const record=guideRecord(state.guide,kind,id);
+    if(!record)return;
+    const value=key==='item-color'?input.value.trim():input.value;
+    if(field==='color'&&!/^(?:#[a-f0-9]{6})?$/i.test(value))return;
+    const values={[field]:value};
+    const flag=guideFlags[field];
+    if(card&&flag&&!event.ssgAutomatic){
+      const manual=field==='number'||!!value;
+      card.dataset[flag[1]]=manual?'1':'0';
+      values[flag[0]]=manual;
+    }
+    Object.assign(record,values);
+    const entry=liveEditors.get(state.guide.id);
+    const submitted=!entry||entry.connection.editFields(Object.fromEntries(Object.entries(values).map(([name,value])=>
+      [SSGLiveModel.fieldKey(kind==='program'?[kind,name]:[kind,id,name]),value])));
+    if(entry&&submitted){
+      const saved=guideRecord(entry.before,kind,id);
+      if(saved)Object.assign(saved,values);
+      scheduleIdleCheckpoint(entry,state.guide.id);
+    }
+    const timing=['formalStart','startTime','endTime','trt'].includes(field);
+    const sectionTitle=kind==='section'&&field==='title';
+    scheduleGuideInputWork(timing,!!entry&&!submitted,sectionTitle);
+    if(event.ssgAutomatic||event.type==='change'&&(timing||sectionTitle))flushGuideInputWork();
+  }
+
+  let guideInputWork=null;
+  function scheduleGuideInputWork(timing=false,early=false,sectionTitles=false){
+    if(guideInputWork?.guide===state.guide){
+      guideInputWork.timing ||= timing;
+      guideInputWork.early ||= early;
+      guideInputWork.sectionTitles ||= sectionTitles;
+      return;
+    }
+    clearTimeout(guideInputWork?.timer);
+    guideInputWork={guide:state.guide,timing,early,sectionTitles,timer:setTimeout(flushGuideInputWork,early?0:180)};
+  }
+
+  function flushGuideInputWork(){
+    const work=guideInputWork;
+    if(!work)return;
+    guideInputWork=null;
+    clearTimeout(work.timer);
+    if(work.guide!==state.guide||!$('page-editor')?.classList.contains('active'))return;
+    if(work.sectionTitles){
+      const labels=new Map(state.guide.sections.map(section=>[section.id,section.title||'Section']));
+      for(const option of $('sectionsRoot').querySelectorAll('.item-card select option')){
+        const label=labels.get(option.value);
+        if(label&&option.textContent!==label)option.textContent=label;
+      }
+    }
+    if(work.timing){
+      const changes=recalculateEditorTimes(true);
+      const entry=liveEditors.get(state.guide.id);
+      if(!entry)return;
+      const key=SSGLiveModel.fieldKey;
+      const values={};
+      for(const {kind,id,field,value,flag} of changes){
+        values[key([kind,id,field])]=value;
+        values[key([kind,id,flag])]=false;
+      }
+      if(work.early||!entry.connection.editFields(values)){
+        scheduleGuideAutoSave(true);
+        return;
+      }
+      for(const {kind,id,field,value,flag} of changes){
+        const row=guideRecord(entry.before,kind,id);
+        if(row)Object.assign(row,{[field]:value,[flag]:false});
+      }
+      scheduleIdleCheckpoint(entry,state.guide.id);
+    }else{
+      if(work.early)scheduleGuideAutoSave(true);
+      if(!matchMedia('(max-width: 980px)').matches||!$('livePreviewBody')?.closest('.preview-collapsed'))renderLivePreview();
+    }
+  }
+
+  function patchFocusedGuide(entry,incoming){
+    const local=state.guide, baseline=entry.before;
+    const rows=guide=>new Map([...(guide.standaloneItems||[]),...(guide.sections||[]).flatMap(section=>section.items)].map(row=>[row.id,row]));
+    const sections=guide=>new Map((guide.sections||[]).map(row=>[row.id,row]));
+    const localItems=rows(local), priorItems=rows(baseline), localSections=sections(local), priorSections=sections(baseline);
+    for(const [kind,records] of [
+      ['program',[incoming]], ['section',incoming.sections||[]],
+      ['item',[...(incoming.standaloneItems||[]),...(incoming.sections||[]).flatMap(section=>section.items)]]
+    ]){
+      for(const record of records){
+        const row=kind==='program'?local:(kind==='item'?localItems:localSections).get(record.id);
+        if(!row)continue;
+        const changed=Object.entries(guideInputs[kind]).filter(([,field])=>Object.hasOwn(record,field)&&record[field]!==row[field]);
+        const flags=kind==='program'?[]:Object.values(guideFlags).filter(([flag])=>Object.hasOwn(record,flag)&&record[flag]!==row[flag]);
+        if(!changed.length&&!flags.length)continue;
+        const card=kind==='program'?$('page-editor'):$('sectionsRoot').querySelector(
+          '[data-'+kind+'-id="'+CSS.escape(record.id)+'"]');
+        const before=kind==='program'?baseline:(kind==='item'?priorItems:priorSections).get(record.id);
+        for(const [selector,field] of changed){
+          const input=card?.querySelector((kind==='program'?'#':'.')+selector);
+          if(input)setGuideValue(input,record[field]??'');
+          row[field]=record[field];
+          if(before)before[field]=record[field];
+        }
+        for(const [flag,dataset] of flags){
+          if(card)card.dataset[dataset]=record[flag]?'1':'0';
+          row[flag]=record[flag];
+          if(before)before[flag]=record[flag];
+        }
+        scheduleGuideInputWork(false,false,kind==='section'&&changed.some(([,field])=>field==='title'));
+      }
+    }
+  }
+
   function syncGuide(){
     if(!state.guide||!$('page-editor')?.classList.contains('active'))return;
     if(String(state.guide.type||'PROGRAM_FLOW').toUpperCase()==='PROGRAM_SEQUENCE'){ syncSequenceGuide(); return; }
-    state.guide.title=$('gTitle')?.value||'';
-    state.guide.eventDate=$('gDate')?.value||'';
-    state.guide.organizersCallTime=$('gCall')?.value||'';
-    state.guide.formalStart=$('gStart')?.value||'';
-    state.guide.mainBgm=$('gBgm')?.value||'';
-    state.guide.fileLink=$('gFile')?.value||'';
+    state.guide.title=guideValue($('gTitle'))||'';
+    state.guide.eventDate=guideValue($('gDate'))||'';
+    state.guide.organizersCallTime=guideValue($('gCall'))||'';
+    state.guide.formalStart=guideValue($('gStart'))||'';
+    state.guide.mainBgm=guideValue($('gBgm'))||'';
+    state.guide.fileLink=guideValue($('gFile'))||'';
     const root=$('sectionsRoot');
     if(!root)return;
     const guide=state.guide;
@@ -2345,21 +2506,22 @@ function getStoredAuth(){
     const readItem=card=>({
       ...priorItems.get(card.dataset.itemId),
       id:card.dataset.itemId,
-      number:card.querySelector('.item-number').value,
+      number:guideValue(card.querySelector('.item-number')),
       manualNumber:card.dataset.manualNumber==='1',
       _manualStart:card.dataset.manualStart==='1',
       _manualEnd:card.dataset.manualEnd==='1',
-      title:card.querySelector('.item-title').value,
-      startTime:card.querySelector('.item-start').value,
-      endTime:card.querySelector('.item-end').value,
-      trt:card.querySelector('.item-trt-input').value,
+      title:guideValue(card.querySelector('.item-title')),
+      startTime:guideValue(card.querySelector('.item-start')),
+      endTime:guideValue(card.querySelector('.item-end')),
+      trt:guideValue(card.querySelector('.item-trt-input')),
       _manualTrt:card.dataset.manualTrt==='1',
-      color:card.querySelector('.item-color').value.trim(),
-      media:card.querySelector('.item-song-search').value,
-      link:card.querySelector('.item-link').value,
+      color:/^(?:#[a-f0-9]{6})?$/i.test(guideValue(card.querySelector('.item-color')).trim())?
+        guideValue(card.querySelector('.item-color')).trim():priorItems.get(card.dataset.itemId)?.color||'',
+      media:card.dataset.selectedMedia||'',
+      link:guideValue(card.querySelector('.item-link')),
       mediaUrl:card.dataset.mediaUrl||'',
-      participants:card.querySelector('.item-participants').value,
-      notes:card.querySelector('.item-notes').value
+      participants:guideValue(card.querySelector('.item-participants')),
+      notes:guideValue(card.querySelector('.item-notes'))
     });
     guide.sections=[];
     guide.standaloneItems=[];
@@ -2374,13 +2536,13 @@ function getStoredAuth(){
       const section={
         ...priorSections.get(card.dataset.sectionId),
         id:card.dataset.sectionId,
-        number:card.querySelector('.sec-number').value,
+        number:guideValue(card.querySelector('.sec-number')),
         manualNumber:card.dataset.manualNumber==='1',
-        title:card.querySelector('.sec-title').value,
-        startTime:card.querySelector('.sec-start').value,
-        endTime:card.querySelector('.sec-end').value,
-        notes:card.querySelector('.sec-notes').value,
-        color:card.querySelector('.sec-color').value,
+        title:guideValue(card.querySelector('.sec-title')),
+        startTime:guideValue(card.querySelector('.sec-start')),
+        endTime:guideValue(card.querySelector('.sec-end')),
+        notes:guideValue(card.querySelector('.sec-notes')),
+        color:guideValue(card.querySelector('.sec-color')),
         _manualStart:card.dataset.manualStart==='1',
         _manualEnd:card.dataset.manualEnd==='1',
         items:Array.from(card.querySelectorAll('.item-card'),readItem)
@@ -2450,6 +2612,7 @@ function getStoredAuth(){
       </div>`;
 
     wrap.dataset.mediaUrl=item.mediaUrl||'';
+    wrap.dataset.selectedMedia=item.media||'';
     setupSongPicker(wrap);
 
     return wrap;
@@ -2460,13 +2623,15 @@ function getStoredAuth(){
     if(!input||!results)return;
     const clearButton=itemCard.querySelector('.guide-media-clear');
     let timer=null;
-    let seq=0;
+    let seq=0, searching=false;
     clearButton.addEventListener('click',()=>{
       clearTimeout(timer);
       seq++;
+      searching=false;
       const link=itemCard.querySelector('.item-link');
-      if(link.value===itemCard.dataset.mediaUrl)link.value='';
+      if(guideValue(link)===itemCard.dataset.mediaUrl)setGuideValue(link,'');
       input.value='';
+      itemCard.dataset.selectedMedia='';
       itemCard.dataset.mediaUrl='';
       clearButton.hidden=true;
       if(itemCard.dataset.manualTrt!=='1')itemCard.querySelector('.item-trt-input').value='';
@@ -2480,7 +2645,8 @@ function getStoredAuth(){
     function runSearch(q,requestSeq){
       const token=state.auth?.token||getStoredAuth()?.token||'';
       google.script.run.withSuccessHandler(function(rows){
-        if(requestSeq!==seq)return;
+        if(requestSeq!==seq||!itemCard.isConnected)return;
+        searching=false;
         rows=(rows||[]).map(result=>({...result,title:result.title||result.name,link:result.link||result.url,mediaType:result.mediaType||result.mimeType}));
         if(!rows.length){
           results.innerHTML='<div class="media-result"><div class="media-result-meta">No matching MCGI songs/media/files found.</div></div>';
@@ -2502,6 +2668,7 @@ function getStoredAuth(){
             // Selected database result goes ONLY into the search field + Link.
             // Item Title is a separate manual field and is never overwritten.
             input.value=title;
+            itemCard.dataset.selectedMedia=title;
             itemCard.dataset.mediaUrl=link;
             clearButton.hidden=!link;
             if(linkInput){
@@ -2518,26 +2685,34 @@ function getStoredAuth(){
           });
         });
       }).withFailureHandler(function(err){
-        if(requestSeq!==seq)return;
+        if(requestSeq!==seq||!itemCard.isConnected)return;
+        searching=false;
         results.innerHTML='<div class="media-result"><div class="media-result-meta">Unable to search MCGI Song / Media Library: '+esc(err?.message||err)+'</div></div>';
       }).apiCall('searchProgramAssets',[q],token);
     }
 
-    input.addEventListener('input',function(){
+    function search(event){
+      if(event.isComposing)return;
       const q=this.value.trim();
       if(timer)clearTimeout(timer);
       seq++;
       const requestSeq=seq;
       if(q.length<1){
+        searching=false;
         results.classList.remove('show');
         results.innerHTML='';
         return;
       }
-      results.innerHTML='<div class="media-result"><div class="media-result-meta">Searching local MCGI Song / Media Database...</div></div>';
+      if(!searching){
+        searching=true;
+        results.innerHTML='<div class="media-result"><div class="media-result-meta">Searching local MCGI Song / Media Database...</div></div>';
+      }
       results.classList.add('show');
       // Short debounce only; the actual search is a local indexed-sheet lookup.
-      timer=setTimeout(()=>runSearch(q,requestSeq),90);
-    });
+      timer=setTimeout(()=>{if(itemCard.isConnected)runSearch(q,requestSeq);},90);
+    }
+    input.addEventListener('input',search);
+    input.addEventListener('compositionend',search);
 
     input.addEventListener('focus',function(){
       if(this.value.trim().length>=1 && results.innerHTML)results.classList.add('show');
@@ -2625,9 +2800,18 @@ function getStoredAuth(){
     const id=guide.id;
     if(!editorVisible(id)||composingEditorInput?.isConnected||
       document.activeElement?.closest('#page-editor .song-picker,#page-editor .media-picker'))return;
-    if(state.guide.type!=='PROGRAM_SEQUENCE')syncGuide();
-    else if(pendingSequenceMetadata)flushSequenceMetadata();
     const focus=document.activeElement;
+    if(state.guide.type!=='PROGRAM_SEQUENCE'){
+      if(focus?.matches('#page-editor input,#page-editor textarea,#page-editor select')){
+        patchFocusedGuide(entry,guide);
+        return;
+      }
+      if(guideInputWork?.guide===state.guide&&guideInputWork.timing){
+        flushGuideInputWork();
+        guide=entry.connection.current();
+      }
+      syncGuide();
+    }else if(pendingSequenceMetadata)flushSequenceMetadata();
     if(state.guide.type==='PROGRAM_SEQUENCE'&&focus?.matches('.seq-unified-input,.seq-title')){
       patchSequenceText(entry,guide,focus);
       return;
@@ -2843,16 +3027,7 @@ function getStoredAuth(){
             if(!sequenceMetadataFrame)sequenceMetadataFrame=requestAnimationFrame(flushSequenceMetadata);
           }else flushSequenceMetadata();
         }else{
-          const card=target.closest('.item-card,.section-card');
-          if(card && !e.ssgAutomatic){
-            if(target.matches('.item-number,.sec-number')) card.dataset.manualNumber='1';
-            if(target.matches('.item-start,.sec-start')) card.dataset.manualStart=target.value?'1':'0';
-            if(target.matches('.item-end,.sec-end')) card.dataset.manualEnd=target.value?'1':'0';
-            if(target.matches('.item-trt-input')) card.dataset.manualTrt=target.value?'1':'0';
-          }
-          if(target.matches('.item-trt-input')||e.type==='change'&&target.matches('.time-input,#gStart')) recalculateEditorTimes();
-          else { syncGuide(); renderLivePreview(); }
-          scheduleGuideAutoSave(true);
+          publishGuideInput(target,e);
         }
         if(e.type==='compositionend'){
           const active=liveEditors.get(state.guide.id);
@@ -2864,8 +3039,11 @@ function getStoredAuth(){
       const input=e.target;
       const picker=input.closest('#page-editor .song-picker,#page-editor .media-picker');
       const take=input.matches('#page-editor .seq-unified-input,#page-editor .seq-title');
-      if(!take&&(!picker||picker.contains(e.relatedTarget)))return;
+      const guideField=state.guide?.type!=='PROGRAM_SEQUENCE'&&input.matches('#page-editor input,#page-editor textarea,#page-editor select');
+      if(!take&&!guideField&&(!picker||picker.contains(e.relatedTarget)))return;
       setTimeout(()=>{
+        if(guideField&&input.isConnected&&document.activeElement!==input&&deferredGuideValues.has(input))
+          setGuideValue(input,guideValue(input));
         const active=liveEditors.get(state.guide?.id);
         if(active)editorGuideUpdate(active,active.connection.current());
         if(!take||!input.isConnected||document.activeElement===input||composingEditorInput===input)return;
@@ -3035,7 +3213,7 @@ function getStoredAuth(){
   function saveGuideClient(){
     if(!state.guide)return;
     if(String(state.guide.type||'PROGRAM_FLOW').toUpperCase()==='PROGRAM_SEQUENCE') syncSequenceGuide();
-    else syncGuide();
+    else {flushGuideInputWork();syncGuide();}
     if(!String(state.guide.title||'').trim()){showToast('Guide/Event Title is required.');return;}
 
     // Existing guides are updates. Do not reopen the Private/Public chooser and

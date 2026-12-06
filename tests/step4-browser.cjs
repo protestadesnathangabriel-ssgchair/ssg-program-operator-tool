@@ -15,7 +15,7 @@ const appBase=(process.env.SSG_MOBILE_BASELINE||process.env.SSG_CRITICAL_BASELIN
 const fixtureId=crypto.randomUUID().slice(0,8);
 const passphrase='Synthetic-emulator-password-4';
 const program='sequence-'+fixtureId, flow='flow-'+fixtureId;
-const recoveryFlow='recovery-flow-'+fixtureId;
+const recoveryFlow='recovery-flow-'+fixtureId, longFlow='long-flow-'+fixtureId;
 const libraryFlow='library-flow-'+fixtureId, librarySequence='library-sequence-'+fixtureId;
 const output=process.env.SSG_STEP4_OUTPUT||'/tmp/ssg-step4-evidence';
 mkdirSync(output,{recursive:true});
@@ -65,7 +65,14 @@ const caseRun=async(name,run)=>{
       mediaUrl:base+'video-backgrounds/Sky.mp4',link:base+'video-backgrounds/Sky.mp4',_manualTrt:false},
       {...flowRecord.standaloneItems[1],media:'Synthetic independent selection',mediaUrl:base+'video-backgrounds/Sky.mp4',
         link:base+'video-backgrounds/Sky.mp4?independent',_manualTrt:true}]};
-    for(const record of [flowRecord,sequenceRecord,populatedGuide])await setDoc(doc(db,'guides',record.id),record);
+    const guideItem=i=>({id:'row-'+i,number:String(i+1),title:'Cue '+i,trt:'1:00',_manualTrt:false,
+      notes:'Original '+i+(i>=22?'\n'+('Technical cue / standby next input\n').repeat(22):'')});
+    const longGuide={...flowRecord,id:longFlow,entryOrder:[
+      ...Array.from({length:12},(_,i)=>'item:row-'+i),...Array.from({length:6},(_,i)=>'section:section-'+i)
+    ],standaloneItems:Array.from({length:12},(_,i)=>guideItem(i)),
+      sections:Array.from({length:6},(_,i)=>({id:'section-'+i,title:'Segment '+i,items:
+        Array.from({length:10},(_,j)=>guideItem(12+i*10+j))}))};
+    for(const record of [flowRecord,sequenceRecord,populatedGuide,longGuide])await setDoc(doc(db,'guides',record.id),record);
   });
   if(process.env.SSG_STEP4_LIBRARY)await env.withSecurityRulesDisabled(async context=>{
     const db=context.firestore();
@@ -163,6 +170,7 @@ const caseRun=async(name,run)=>{
       await owner.getByRole('button',{name:'Add Item to Section',exact:true}).last().click();
       await owner.locator('.section-card').last().locator('.item-title').fill('Nested addition');
       await peer.locator('#gTitle').fill('Populated peer revision');
+      await peer.locator('#gTitle').evaluate(node=>{window.nativeGuideTitle=node;});
       await waiting(programText(display),'Populated peer revision');
       const check=async page=>{
         assert.equal(await page.locator('[data-item-id="opening"] .item-song-search').inputValue(),'');
@@ -186,6 +194,8 @@ const caseRun=async(name,run)=>{
       await check(owner);
       await waiting(programText(display),'Standalone addition');
       await waiting(programText(display),'Nested addition');
+      assert(await peer.locator('#gTitle').evaluate(node=>node===window.nativeGuideTitle&&node===document.activeElement));
+      await peer.locator('#gTitle').blur();
       await peer.waitForFunction(()=>document.querySelectorAll('.section-card').length===2);
       await check(peer);
       await owner.getByRole('button',{name:'Save Guide',exact:true}).click();
@@ -200,27 +210,31 @@ const caseRun=async(name,run)=>{
     finally{await browser.close();await env.cleanup();}
     return;
   }
-  const a=await open(alice,editorUrl(program),0,Boolean(process.env.SSG_MOBILE_PROFILE));
-  const b=await open(bob,promptUrl(program));
-  const c=await open(carol,editorUrl(program));
+  const guideProfile=process.env.SSG_GUIDE_PROFILE==='1';
+  const profileProgram=guideProfile?longFlow:program;
+  const a=await open(alice,editorUrl(profileProgram),0,Boolean(process.env.SSG_MOBILE_PROFILE));
+  const b=await open(bob,promptUrl(profileProgram));
+  const c=await open(carol,editorUrl(profileProgram));
   try{
     if(process.env.SSG_MOBILE_PROFILE){
       const phone=a;
       await waiting(editorStatus(phone),'Live');
       const cdp=await phone.context().newCDPSession(phone);
+      const selector=guideProfile?'[data-item-id="row-12"] .item-notes':'.sequence-item[data-item-id="take-12"] .seq-unified-input';
+      const input=phone.locator(selector);
+      if(guideProfile)await phone.locator('[data-item-id="row-12"] summary').click();
       metrics.mobile=[];
       for(const rate of [1,4]){
         await cdp.send('Emulation.setCPUThrottlingRate',{rate});
-        const input=notes(phone,12);
         await input.fill('');
         await input.focus();
-        await phone.evaluate(()=>{
+        await phone.evaluate(selector=>{
           const target=document.activeElement;
           window.inputTiming?.stop();
           const events=new AbortController();
           const timing={handlers:[],render:[],tasks:[],target,stop:()=>{events.abort();observer.disconnect();}};
           window.inputTiming=timing;
-          const matches=e=>e.target.matches('.sequence-item[data-item-id="take-12"] .seq-unified-input');
+          const matches=e=>e.target.matches(selector);
           const starts=new WeakMap();
           let beforeInput;
           window.addEventListener('beforeinput',e=>{if(matches(e))beforeInput=performance.now();},{capture:true,signal:events.signal});
@@ -236,15 +250,15 @@ const caseRun=async(name,run)=>{
           },{signal:events.signal});
           const observer=new PerformanceObserver(list=>timing.tasks.push(...list.getEntries().map(row=>row.duration)));
           observer.observe({type:'longtask'});
-        });
+        },selector);
         const text='aabbcc quick typing '.repeat(10)+'last profile '+rate;
         for(let i=0;i<text.length;i++){
           await phone.keyboard.insertText(text[i]);
-          if(i%40===20)await title(c,15).fill('PEER '+rate+' '+i);
+          if(i%40===20)await (guideProfile?c.locator('[data-item-id="row-15"] .item-title'):title(c,15)).fill('PEER '+rate+' '+i);
           await sleep(12);
         }
         const local=await input.inputValue();
-        const expected=text.toUpperCase();
+        const expected=guideProfile?text:text.toUpperCase();
         assert.equal(local,process.env.SSG_MOBILE_BASELINE?expected:text);
         const sent=performance.now();
         await waiting(programText(b),expected);
@@ -253,11 +267,105 @@ const caseRun=async(name,run)=>{
           sameNode:inputTiming.target===document.activeElement
         }));
         const p95=values=>values.sort((a,b)=>a-b)[Math.ceil(values.length*.95)-1];
+        if(guideProfile&&!process.env.SSG_MOBILE_BASELINE){
+          assert(observation.sameNode,'Guide kept the focused native textarea');
+          assert(p95(observation.render)<(rate===1?50:100),'Guide input-to-frame p95 meets the mobile target');
+        }
         metrics.mobile.push({rate,inputs:text.length,handlerSamples:observation.handlers.length,
           handlerP95:p95(observation.handlers),frameP95:p95(observation.render),longTasks:observation.tasks.length,
           finalRemoteMs:Math.round(performance.now()-sent),sameNode:observation.sameNode,exact:true});
       }
-      if(!process.env.SSG_MOBILE_BASELINE){
+      if(guideProfile&&!process.env.SSG_MOBILE_BASELINE){
+        await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});
+        const row='[data-item-id="row-12"]';
+        const section='[data-section-id="section-0"]';
+        const fields=[
+          ['#gTitle','Mixed Case Program'],['#gCall','7:30 AM'],['#gBgm','Mixed BGM'],['#gFile','https://example.invalid/General'],
+          [section+' .sec-title','Mixed Section'],[section+' .sec-number','II-aa'],[section+' .sec-notes','Section remarks aa'],
+          [row+' .item-title','Mixed Cue aa'],[row+' .item-number','16-aa'],[row+' .item-participants','Participants aa'],
+          [row+' .item-link',base+'video-backgrounds/Sky.mp4?CaseSensitive'],[row+' .item-color','#1a2b3c'],
+          [section+' .sec-hex','#274369']
+        ];
+        for(const [path,value] of fields){
+          const field=phone.locator(path);
+          await field.fill('');
+          await phone.keyboard.insertText(value.slice(0,-2));
+          await phone.keyboard.insertText(value.slice(-2));
+          assert.equal(await field.inputValue(),value,path);
+          await field.press('Tab');
+        }
+        await phone.locator('#gDate').fill('2026-12-06');
+        await phone.locator(row+' .item-song-search').fill('temporary search text');
+        await phone.locator('#gTitle').focus();
+        await waiting(editorStatus(phone),'Live');
+        assert.equal(await phone.evaluate(()=>state.guide.sections[0].items[0].media||''),'');
+        await phone.locator(section+' .sec-start').fill('10:00 AM');
+        await phone.locator(section+' .sec-start').press('Tab');
+        await phone.locator(section+' .sec-end').fill('10:30 AM');
+        await phone.locator(section+' .sec-end').press('Tab');
+        await phone.locator(row+' .item-start').fill('10:02 AM');
+        await phone.locator(row+' .item-start').press('Tab');
+        await phone.locator(row+' .item-end').fill('10:04 AM');
+        await phone.locator(row+' .item-end').press('Tab');
+        await phone.locator(row+' .item-trt-input').fill('2:00');
+        await phone.locator(row+' .item-trt-input').press('Tab');
+        await phone.locator('#gStart').fill('9:00 AM');
+        await phone.locator('#gStart').press('Tab');
+        assert.equal(await phone.locator('[data-item-id="row-1"] .item-start').inputValue(),'9:01 AM');
+        assert.equal(await phone.locator('[data-item-id="row-13"] .item-start').inputValue(),'10:04 AM');
+        await input.fill('Aaa');
+        await phone.keyboard.press('End');
+        await phone.keyboard.press('Enter');
+        await phone.keyboard.insertText('bb');
+        await phone.keyboard.press('Backspace');
+        await phone.keyboard.press('Control+z');
+        assert((await input.inputValue()).endsWith('bb'));
+        await phone.keyboard.press('ArrowLeft');
+        await phone.keyboard.insertText('c');
+        await input.evaluate(node=>{
+          node.setSelectionRange(node.value.length,node.value.length);
+          node.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+          node.setRangeText(' Ñ',node.value.length,node.value.length,'end');
+          node.dispatchEvent(new CompositionEvent('compositionupdate',{bubbles:true,data:'Ñ'}));
+          node.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true,data:'Ñ'}));
+          node.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'Ñ'}));
+        });
+        await phone.context().grantPermissions(['clipboard-read','clipboard-write']);
+        await phone.evaluate(()=>navigator.clipboard.writeText(' paste Aa https://example.invalid/Case'));
+        await phone.keyboard.press('Control+v');
+        const expected=await input.inputValue();
+        assert.equal(expected,'Aaa\nbcb Ñ paste Aa https://example.invalid/Case');
+        await c.waitForFunction(({row,expected})=>document.querySelector(row+' .item-notes').value===expected,{row,expected});
+        await waiting(programText(b),'bcb Ñ paste Aa https://example.invalid/Case');
+        await input.evaluate(node=>{
+          node.setSelectionRange(2,5,'backward');
+          window.selectedGuideInput=node;
+        });
+        await c.locator('[data-item-id="row-14"] .item-title').fill('Independent peer Cue');
+        await phone.waitForFunction(()=>document.querySelector('[data-item-id="row-14"] .item-title').value==='Independent peer Cue');
+        assert.deepEqual(await input.evaluate(node=>[
+          node===document.activeElement,node===window.selectedGuideInput,node.selectionStart,node.selectionEnd,node.selectionDirection,node.value
+        ]),[true,true,2,5,'backward',expected]);
+        const remoteTimes=[];
+        for(let index=0;index<12;index++){
+          const value='Guide remote sample '+index+' end';
+          const started=performance.now();
+          await phone.locator('[data-item-id="row-14"] .item-title').fill(value);
+          await waiting(programText(b),value);
+          remoteTimes.push(performance.now()-started);
+        }
+        remoteTimes.sort((a,b)=>a-b);
+        metrics.guideRemote={samples:remoteTimes.length,p95:remoteTimes[Math.ceil(remoteTimes.length*.95)-1]};
+        assert(metrics.guideRemote.p95<1000,'Guide remote p95 meets the one-second target');
+        await phone.getByRole('button',{name:'Save Guide',exact:true}).click();
+        await waiting(phone.locator('#guideSaveStatus'),'Saved');
+        await phone.reload();
+        await waiting(editorStatus(phone),'Live');
+        assert.equal(await input.inputValue(),expected);
+        assert.equal(await phone.locator(row+' .item-link').inputValue(),base+'video-backgrounds/Sky.mp4?CaseSensitive');
+        assert.equal(await phone.locator(row+' .item-number').inputValue(),'16-aa');
+      }
+      if(!process.env.SSG_MOBILE_BASELINE&&!guideProfile){
         const input=notes(phone,12);
         await input.press('End');
         const before=await input.inputValue();
