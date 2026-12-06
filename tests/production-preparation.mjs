@@ -5,7 +5,7 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {runInNewContext} from 'node:vm';
-import {backup,demo,encode,load,prefix,project,restore,sha,transport,verify} from '../production/backup.mjs';
+import {backup,collections,coverage,demo,encode,load,prefix,project,restore,sha,transport,verify} from '../production/backup.mjs';
 import {classify,review} from '../production/compatibility.mjs';
 import {capture} from '../production/metadata.mjs';
 import {application,buildPackage,requireRelease,site,staging,v1,validateTargets,verifyAssets} from '../production/transition.mjs';
@@ -19,51 +19,73 @@ const settings={production:{firebase:project,site,workerName:'ssg-operate-v2-pro
   staging:{...staging}};
 const temp=t=>{const dir=mkdtempSync(join(tmpdir(),'ssg-prod-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));return dir;};
 
-test('recursive typed backup resumes at a page cursor and verifies immutable content',async t=>{
+test('targeted backup resumes and preserves typed records without querying other collections',async t=>{
   const dir=temp(t);
   const existing=row('guides/v1',{title:typed('Synthetic'),large:{integerValue:'9223372036854775807'},
     minusZero:{doubleValue:-0},point:{geoPointValue:{latitude:1,longitude:2}},bytes:{bytesValue:'AQID'},
     ref:{referenceValue:prefix(demo)+'/guides/v1'},timestamp:{timestampValue:now}});
-  const child=row('guides/deleted-parent/children/nested',{value:typed('preserved')});
-  let repeat=-1, interrupted=true;
-  const request=async(path,body)=>{
-    if(path===':listCollectionIds')return {collectionIds:['guides']};
-    if(path==='/guides?pageSize=2&showMissing=true'){
-      repeat++;
-      return {documents:[existing,{name:prefix(demo)+'/guides/deleted-parent'}],nextPageToken:'page2'};
+  const lineup=row('lineups/deck',{name:typed('preserved')});
+  const paths=[];
+  let interrupted=true;
+  const request=async(path,_body,cost,write,reserve)=>{
+    assert.equal(write,false);
+    reserve(cost);
+    paths.push(path);
+    const collection=path.split('?')[0].slice(1);
+    assert(collections.includes(collection));
+    if(collection==='guides'){
+      if(!path.includes('pageToken='))return {documents:[existing],nextPageToken:'second'};
+      if(interrupted)throw Error('interrupted');
     }
-    if(path==='/guides/deleted-parent:listCollectionIds'){
-      if(interrupted)throw Error('budget stop');
-      return {collectionIds:['children']};
-    }
-    if(path==='/guides/deleted-parent/children?pageSize=2&showMissing=true')return {documents:[child]};
-    if(path.includes(':listCollectionIds'))return {};
-    if(path==='/guides?pageSize=2&showMissing=true&pageToken=page2')return {};
-    assert.fail(path);
+    return collection==='lineups'?{documents:[lineup]}:{};
   };
-  await assert.rejects(backup({dir,projectId:demo,request,pageSize:2}),/budget stop/);
-  assert.equal(load(join(dir,'checkpoint.json')).documents,1);
+  await assert.rejects(backup({dir,projectId:demo,request}),/interrupted/);
+  assert.equal(load(join(dir,'checkpoint.json')).reservedReads,40);
   interrupted=false;
-  const {manifest,digest}=await backup({dir,projectId:demo,request,pageSize:2});
-  assert.equal(repeat,0);
+  const {manifest,digest}=await backup({dir,projectId:demo,request});
+  assert.equal(paths.filter(path=>path==='/guides?pageSize=20').length,1);
   assert.equal(manifest.documents,2);
-  assert.equal(manifest.missingParents,1);
+  assert.equal(manifest.reservedReads,160);
+  assert.equal(manifest.completeDatabase,false);
+  assert.equal(manifest.coverage,coverage);
   assert(Object.is(load(join(dir,manifest.pages[0].file))[0].fields.minusZero.doubleValue,-0));
-  assert.deepEqual(load(join(dir,manifest.pages[1].file))[0],child);
   const writes=[];
-  const restoreRequest=async(path,payload)=>{
+  const opts={dir,source:demo,target:demo,expected:digest,request:async(path,payload)=>{
     if(path===':commit'){writes.push(payload.writes[0]);return {};}
     return path==='/guides/v1'?{updateTime:'newer'}:null;
-  };
-  const opts={dir,source:demo,target:demo,expected:digest,request:restoreRequest};
+  }};
   assert.deepEqual(await restore(opts),{existing:1,missing:1,created:0,remaining:1});
   await restore({...opts,apply:true,maxWrites:1});
-  assert.equal(writes.length,1);
   assert.deepEqual(writes[0].currentDocument,{exists:false});
-  assert.equal(writes[0].update.name,child.name);
+  assert.equal(writes[0].update.name,lineup.name);
   await assert.rejects(restore({...opts,target:project}),/original project/);
   writeFileSync(join(dir,manifest.pages[1].file),'[]');
   assert.throws(()=>verify(dir,demo,digest),/checksum mismatch/);
+});
+
+test('targeted budget is durable across retries and invocations',async t=>{
+  const dir=temp(t);
+  let calls=0;
+  const request=transport(demo,{reads:1000,calls:100,local:true,wait:async()=>{},
+    fetcher:async()=>{calls++;return new Response('',{status:503});}});
+  await assert.rejects(backup({dir,projectId:demo,request,readLimit:50}),/budget exhausted/);
+  assert.equal(calls,2);
+  assert.equal(load(join(dir,'checkpoint.json')).reservedReads,40);
+  await assert.rejects(backup({dir,projectId:demo,request,readLimit:50}),/budget exhausted/);
+  assert.equal(calls,3);
+  assert.equal(load(join(dir,'checkpoint.json')).reservedReads,50);
+  assert.throws(()=>verify(dir,demo),/ENOENT/);
+});
+
+test('targeted protection rejects a legacy checkpoint and an excluded result',async t=>{
+  const dir=temp(t);
+  writeFileSync(join(dir,'checkpoint.json'),JSON.stringify({version:1,project:demo}));
+  await assert.rejects(backup({dir,projectId:demo,request:()=>assert.fail('legacy checkpoint must not make requests')}),/coverage/);
+  rmSync(join(dir,'checkpoint.json'));
+  await assert.rejects(backup({dir,projectId:demo,request:async(_path,_body,cost,_write,reserve)=>{
+    reserve(cost);
+    return {documents:[row('songLibrary/excluded',{})]};
+  }}),/Unexpected targeted document/);
 });
 
 test('read-only transport refreshes once, budgets retries and rejects a commit by default',async()=>{
@@ -88,7 +110,6 @@ test('legacy IDs, ownership, formats and explicit incompatibilities pass through
   assert.equal(classify(row('guides/Flow_v1',{...fields,createdAt:{timestampValue:now}}),demo)[0].category,'checkpoint-would-convert-field-type');
   assert.equal(classify(row('guides/Flow_v1',{...fields,_liveCheckpoint:{mapValue:{fields:{}}}}),demo)[0].blocking,true);
   assert.equal(classify(row('users/admin',{role:typed('Admin')}),demo)[0].blocking,true);
-  assert.equal(classify(row('songLibrary/old',{name:typed('Café'),searchTerms:{arrayValue:{values:[typed('café')]}}}),demo)[0].blocking,false);
   const sequence={id:'SEQ_v1',type:'PROGRAM_SEQUENCE',title:'Old Sequence',sections:[{id:'SEC_seq',title:'TAKE',items:[{id:'ITM_seq',notes:'Old script'}]}]};
   assert.equal(classify(row('guides/SEQ_v1',value(sequence).mapValue.fields),demo)[0].category,'guide-seed-compatible');
   const recovered=SSGLiveModel.guide(seed(guide,guide.id),guide);
@@ -152,6 +173,8 @@ test('production package and release evidence fail closed on target, quota, fres
   requireRelease(opts);
   assert.throws(()=>requireRelease({...opts,evidence:{...evidence,editsFrozen:false}}),/editsFrozen/);
   assert.throws(()=>requireRelease({...opts,evidence:{...evidence,checkedAt:now}}),/Refresh/);
+  assert.throws(()=>requireRelease({...opts,evidence:{...evidence,backupCoverage:'recursive'}}),/evidence mismatch/);
+  assert.throws(()=>requireRelease({...opts,evidence:{...evidence,excludedDataProtectionAccepted:false}}),/excludedDataProtectionAccepted/);
   evidence.quota.firestoreReads.projectedPercent=80;
   assert.throws(()=>requireRelease(opts),/firestoreReads/);
 });
@@ -175,17 +198,17 @@ test('read-only metadata masks identity secrets and pins the original project',a
   assert(!JSON.stringify(metadata).includes('synthetic-ignored'));
 });
 
-test('isolated Firestore REST backup and create-only recovery preserve nested paths and typed values',
+test('isolated Firestore REST backup and create-only recovery restrict coverage and preserve typed values',
   {skip:process.env.SSG_PRODUCTION_EMULATOR!=='1'},async t=>{
   const dir=temp(t), request=transport(demo,{local:true,reads:2500,calls:2500});
   const cohort='fixture_'+crypto.randomUUID().replaceAll('-','');
-  const key=cohort+'/missing/children/doc';
+  const key='guides/'+cohort;
   const name=prefix(demo)+'/'+key;
   const fields={big:{integerValue:'9223372036854775807'},time:{timestampValue:now},bytes:{bytesValue:'YWJj'},
-    label:typed('Legacy synthetic'),reference:{referenceValue:prefix(demo)+'/'+cohort+'/missing'}};
+    label:typed('Legacy synthetic'),reference:{referenceValue:prefix(demo)+'/'+key}};
   await request(':commit',{writes:[{update:{name,fields},currentDocument:{exists:false}}]},0,true);
-  const result=await backup({dir,projectId:demo,request,pageSize:8});
-  assert(result.manifest.missingParents>=1);
+  const result=await backup({dir,projectId:demo,request});
+  assert.equal(result.manifest.completeDatabase,false);
   const found=result.manifest.pages.flatMap(page=>load(join(dir,page.file))).find(doc=>doc.name===name);
   assert.deepEqual(found.fields,fields);
   await request(':commit',{writes:[{delete:name,currentDocument:{updateTime:found.updateTime}}]},0,true);

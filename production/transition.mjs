@@ -2,7 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {closeSync,existsSync,fsyncSync,mkdirSync,openSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {atomic,backup,load,privateDirectory,project,restore,sha,transport,verify} from './backup.mjs';
+import {atomic,backup,load,privateDirectory,project,readCeiling,coverage,restore,sha,transport,verify} from './backup.mjs';
 import {review} from './compatibility.mjs';
 import {capture} from './metadata.mjs';
 
@@ -75,14 +75,14 @@ export function validateTargets(settings){
 
 export function requireRelease({evidence,manifestSha,metadataSha,reviewSha,revision,worker,accountId}){
   check(evidence?.authorization==='OWNER AUTHORIZES CONTROLLED PRODUCTION RELEASE'&&evidence.application===application&&
-    evidence.preparation===revision&&evidence.backupSha256===manifestSha&&evidence.metadataSha256===metadataSha&&evidence.reviewSha256===reviewSha&&
+    evidence.preparation===revision&&evidence.backupSha256===manifestSha&&evidence.backupCoverage===coverage&&evidence.metadataSha256===metadataSha&&evidence.reviewSha256===reviewSha&&
     evidence.productionWorker===worker&&evidence.productionAccountId===accountId&&evidence.pagesBranch==='main'&&evidence.pagesPath==='/'&&evidence.pagesBuild==='legacy',
     'Owner release authorization or evidence mismatch');
   const now=Date.now(), time=Date.parse(evidence.checkedAt);
   check(Number.isFinite(time)&&time<=now&&now-time<=60*60*1000,'Refresh the owner release checks');
-  for(const flag of ['backupReconciledUnderFreeze','identityAndRoleChecksComplete','legacyDraftsReconciled','editsFrozen',
+  for(const flag of ['targetedProtectionReconciledUnderFreeze','identityAndRoleChecksComplete','legacyDraftsReconciled','editsFrozen',
     'pendingEditsReconciled','dedicatedNamespaceConfirmed','requiredIndexesReady','stagingIndependentlyVerified',
-    'freePlansConfirmed','maintenancePlanReady'])check(evidence[flag]===true,'Missing owner attestation: '+flag);
+    'freePlansConfirmed','maintenancePlanReady','excludedDataProtectionAccepted'])check(evidence[flag]===true,'Missing owner attestation: '+flag);
   for(const item of ['firestoreReads','firestoreWrites','firestoreDeletes','firestoreStorage','firestoreEgress',
     'auth','workerRequests','workerCpu','doRequests','doDuration','sqliteReads','sqliteWrites','sqliteStorage']){
     const load=evidence.quota?.[item];
@@ -151,7 +151,7 @@ async function main([mode,revision,directory,...args]){
   if(mode==='prepare'){
     const [approval,readLimit,callLimit,metadataLimit]=args;
     check(approval===readApproval&&args.length===4,'Explicit owner read-only authorization required');
-    const reads=positive(readLimit,40000),calls=positive(callLimit,80000),metadataCalls=positive(metadataLimit,100);
+    const reads=positive(readLimit,readCeiling),calls=positive(callLimit,readCeiling),metadataCalls=positive(metadataLimit,100);
     const metadataFile=join(dir,'production-metadata.json');
     const pagesFile=join(dir,'v1-pages.json'), servedFile=join(dir,'v1-served.json');
     atomic(pagesFile,readPages());
@@ -167,20 +167,24 @@ async function main([mode,revision,directory,...args]){
       finally{closeSync(fd);}
       renameSync(temp,archive);
     }
-    let nextProgress=500;
-    if(!existsSync(join(dir,'manifest.json')))await backup({dir,projectId:project,request:transport(project,{reads,calls}),
-      progress:count=>{
-        if(count<nextProgress)return;
-        console.log('Documents saved',count);
-        nextProgress=(Math.floor(count/500)+1)*500;
-      }});
+    let checkpointReads=0;
+    try{
+      if(!existsSync(join(dir,'manifest.json')))await backup({dir,projectId:project,readLimit:reads,
+        request:transport(project,{reads,calls}),progress:(_count,reserved)=>{checkpointReads=reserved;}});
+      else checkpointReads=verify(dir,project).manifest.reservedReads;
+    }finally{
+      const checkpoint=join(dir,'checkpoint.json');
+      if(existsSync(checkpoint))checkpointReads=load(checkpoint).reservedReads??checkpointReads;
+      console.log('Targeted reserved Firestore document reads',checkpointReads,'of',reads,'(maximum 1000)');
+    }
+    check(checkpointReads<=reads,'Existing targeted protection exceeds the selected budget');
     const result=review(dir,project);
     if(!metadata.identity?.googleEnabled||!metadata.identity.authorizedDomains?.includes(new URL(root).hostname)){
       result.findings.push({category:'production-google-auth-or-domain-not-ready'});
       result.passed=false;
     }
     atomic(join(dir,'compatibility-private.json'),result);
-    const seal={application,v1,revision,project,archiveSha256:sha(readFileSync(archive)),pagesSha256:sha(readFileSync(pagesFile)),servedV1Sha256:sha(readFileSync(servedFile)),
+    const seal={application,v1,revision,project,backupCoverage:coverage,reservedReads:checkpointReads,archiveSha256:sha(readFileSync(archive)),pagesSha256:sha(readFileSync(pagesFile)),servedV1Sha256:sha(readFileSync(servedFile)),
       manifestSha256:result.manifest,metadataSha256:sha(readFileSync(metadataFile)),
       reviewSha256:sha(readFileSync(join(dir,'compatibility-private.json')))};
     atomic(join(dir,'production-seal.json'),seal);
@@ -191,7 +195,7 @@ async function main([mode,revision,directory,...args]){
   if(mode==='verify'){
     check(/^[a-f0-9]{64}$/.test(args[0]||''),'An independently saved manifest SHA-256 is required');
     const result=verify(dir,project,args[0]);
-    console.log(JSON.stringify({sha256:result.digest,documents:result.manifest.documents}));
+    console.log(JSON.stringify({sha256:result.digest,documents:result.manifest.documents,coverage,reservedReads:result.manifest.reservedReads}));
     return;
   }
   if(mode.startsWith('restore-')){
@@ -215,7 +219,7 @@ async function main([mode,revision,directory,...args]){
   const metadataSha=sha(readFileSync(join(dir,'production-metadata.json'))),
     reviewSha=sha(readFileSync(join(dir,'compatibility-private.json')));
   const seal=load(join(dir,'production-seal.json'));
-  check(seal.application===application&&seal.v1===v1&&seal.revision===revision&&seal.project===project&&
+  check(seal.application===application&&seal.v1===v1&&seal.revision===revision&&seal.project===project&&seal.backupCoverage===coverage&&seal.reservedReads===result.reservedReads&&
     seal.manifestSha256===result.manifest&&seal.metadataSha256===metadataSha&&seal.reviewSha256===reviewSha&&
     seal.archiveSha256===sha(readFileSync(join(dir,'v1-website.tar')))&&
     seal.pagesSha256===sha(readFileSync(join(dir,'v1-pages.json')))&&

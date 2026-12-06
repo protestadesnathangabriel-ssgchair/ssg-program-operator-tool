@@ -13,8 +13,6 @@ function changesFirestoreType(value){
   return false;
 }
 
-const libraries=new Set(['mediaLibrary','songLibrary','lyricsLibrary']);
-
 export function classify(doc,project){
   const path=keyOf(doc.name,project), [collection,id]=path.split('/');
   const typed=doc.fields||{};
@@ -39,10 +37,6 @@ export function classify(doc,project){
     if(['officer','admin'].includes(role))return [flag(role==='admin'?'admin-role':'officer-role')];
     return [flag('noncanonical-role',Boolean(role&&['officer','admin'].includes(role.toLowerCase())))];
   }
-  if(libraries.has(collection)){
-    const searchable=typed.searchTerms?.arrayValue?.values?.some(value=>typeof value.stringValue==='string'&&value.stringValue.length>1);
-    return [flag(searchable?'search-terms-present':'library-search-terms-missing',!searchable)];
-  }
   if(collection==='guideLiveDrafts'||collection==='livePrograms')return [flag('legacy-live-record')];
   if(collection==='operatorSessions')return [flag('operator-presence')];
   if(collection==='lineups'||collection==='officerAccessRequests')return [flag(collection)];
@@ -63,5 +57,5 @@ export function review(dir,project,expected){
     }
   }
   if(!counts['admin-role'])findings.push({category:'no-admin-role-found'});
-  return {manifest:digest,counts,findings,passed:findings.length===0};
+  return {manifest:digest,coverage:manifest.coverage,reservedReads:manifest.reservedReads,counts,findings,passed:findings.length===0};
 }
