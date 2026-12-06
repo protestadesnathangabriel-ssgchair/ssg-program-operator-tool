@@ -187,15 +187,36 @@ test('read-only metadata masks identity secrets and pins the original project',a
     if(url.includes('/releases/'))return Response.json({name:'release',rulesetName:'projects/'+project+'/rulesets/abc'});
     if(url.includes('/rulesets/'))return Response.json({name:'ruleset',source:{files:[{name:'firestore.rules',content:'rules_version = "2";'}]}});
     if(url.includes('/indexes?'))return Response.json({indexes:[{state:'READY'}]});
-    if(url.includes('/fields?'))return Response.json({fields:[{name:'override'}]});
-    if(url.includes('/defaultSupportedIdpConfigs/'))return Response.json({enabled:true,clientSecret:'synthetic-ignored'});
-    if(url.includes('/config?'))return Response.json({authorizedDomains:['example.invalid'],signIn:{anonymous:{enabled:true}},other:'synthetic-ignored'});
+    if(url.includes('/fields?')){
+      assert.equal(new URL(url).searchParams.get('filter'),'indexConfig.usesAncestorConfig:false');
+      return Response.json({fields:[{name:'override'}]});
+    }
+    if(url.includes('/defaultSupportedIdpConfigs/')){
+      assert.equal(new URL(url).pathname,'/v2/projects/'+project+'/defaultSupportedIdpConfigs/google.com');
+      assert.equal(new URL(url).searchParams.get('fields'),'enabled');
+      return Response.json({enabled:true,clientSecret:'synthetic-ignored'});
+    }
+    if(url.includes('/config?')){
+      assert.equal(new URL(url).pathname,'/v2/projects/'+project+'/config');
+      assert.equal(new URL(url).searchParams.get('fields'),
+        'name,authorizedDomains,signIn(allowDuplicateEmails,anonymous(enabled),email(enabled,passwordRequired)),mfa(state)');
+      return Response.json({authorizedDomains:['example.invalid'],signIn:{anonymous:{enabled:true}},other:'synthetic-ignored'});
+    }
     return Response.json({name:'projects/'+project+'/databases/(default)',locationId:'sample'});
   }});
   assert.equal(methods.length,7);
   assert(methods.every(method=>method==='GET'));
   assert.equal(metadata.identity.googleEnabled,true);
   assert(!JSON.stringify(metadata).includes('synthetic-ignored'));
+});
+
+test('metadata HTTP 400 identifies the endpoint without exposing the provider response',async()=>{
+  const sensitive='private-fixture-token-and-record';
+  await assert.rejects(capture({calls:7,authToken:()=>sensitive,request:async url=>{
+    if(url.includes('/releases/'))return Response.json({rulesetName:'projects/'+project+'/rulesets/abc'});
+    if(url.includes('/fields?'))return Response.json({error:{message:sensitive}},{status:400});
+    return Response.json({});
+  }}),{message:'Read-only configuration metadata request failed at Firestore fields with HTTP 400'});
 });
 
 test('isolated Firestore REST backup and create-only recovery restrict coverage and preserve typed values',
