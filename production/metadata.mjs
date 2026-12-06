@@ -36,14 +36,25 @@ export async function capture({calls,request=fetch,authToken}){
     throw Error('Metadata retry budget exhausted at '+endpoint);
   }
   async function pages(path,field,filter){
-    const results=[];
+    const results=[], seenTokens=new Set();
+    const endpoint='Firestore '+field;
     let cursor;
     do{
-      const query=new URLSearchParams({pageSize:'50',...(filter?{filter}:{}),...(cursor?{pageToken:cursor}:{})});
-      const page=await get('Firestore '+field,'firestore.googleapis.com',path+'?'+query);
-      results.push(...(page[field]||[]));
-      if(cursor&&page.nextPageToken===cursor)throw Error('Metadata pagination stalled');
+      // Match Firebase CLI's all-collection inventory request. Let Firestore
+      // choose its page size and retain the filter when following page tokens.
+      const query=new URLSearchParams();
+      if(filter)query.set('filter',filter);
+      if(cursor)query.set('pageToken',cursor);
+      const page=await get(endpoint,'firestore.googleapis.com',path+(query.size?'?'+query:''));
+      if(!page||typeof page!=='object'||Array.isArray(page)||
+        (Object.hasOwn(page,field)&&!Array.isArray(page[field]))||
+        (Object.hasOwn(page,'nextPageToken')&&typeof page.nextPageToken!=='string')){
+        throw Error('Invalid configuration metadata response at '+endpoint);
+      }
+      for(const entry of page[field]??[])results.push(entry);
       cursor=page.nextPageToken;
+      if(cursor&&seenTokens.has(cursor))throw Error('Metadata pagination stalled at '+endpoint);
+      if(cursor)seenTokens.add(cursor);
     }while(cursor);
     return results;
   }
@@ -53,7 +64,7 @@ export async function capture({calls,request=fetch,authToken}){
     throw Error('Production ruleset target mismatch');
   const rules=await get('Firebase Rules ruleset',ruleHost,'/v1/'+release.rulesetName);
   const indexes=await pages(base+'/collectionGroups/-/indexes','indexes');
-  const fields=await pages(base+'/collectionGroups/-/fields','fields','indexConfig.usesAncestorConfig:false');
+  const fields=await pages(base+'/collectionGroups/-/fields','fields','indexConfig.usesAncestorConfig=false OR ttlConfig:*');
   const auth=await get('Identity Toolkit project config','identitytoolkit.googleapis.com','/v2/projects/'+project+'/config?'+new URLSearchParams({
     fields:'name,authorizedDomains,signIn(allowDuplicateEmails,anonymous(enabled),email(enabled,passwordRequired)),mfa(state)'
   }));
