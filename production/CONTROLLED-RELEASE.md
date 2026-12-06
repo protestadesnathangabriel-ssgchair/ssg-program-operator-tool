@@ -2,33 +2,43 @@
 
 Official URL https://ssgoperate.web.app/. Use the **existing** Hosting site ssgoperate in Firebase project ssg-program-operator-tool. GitHub remains the source repository. The old Pages source main at 1118284794bb8820bd8e517a4f0d12bee4c7da1f is preserved as V1 history. The application is af3327fada782ed74885ea728f9ac972a1050417. Use the exact updated preparation branch tip from the handoff and keep the accepted bb979c28d033320e0579784d9b5629bfc58e4231 backup seal. No new backup, migration or acceptance run is part of this release.
 
-## Read-only clearance
+## Conditional quota clearance
 
-From the clean updated preparation checkout in Cloud Shell, set up the pinned CLI in persistent storage and run the bounded quota check. This proves site membership using the explicit production project's Hosting Sites API. It fails before further work when the site cannot be verified.
+The owner verified that the existing ssgoperate site belongs to the original project. Do not repeat quota discovery. Keep the existing release guard’s association check at deployment time.
 
-    (
-      set -e
-      CLI_DIR="$HOME/.ssg-staging-tools/firebase-14.27.0"
-      if [ "$("$CLI_DIR/node_modules/.bin/firebase" --version 2>/dev/null)" != 14.27.0 ]; then
-        npm install --prefix "$CLI_DIR" --no-save --no-package-lock firebase-tools@14.27.0
-      fi
-      export PATH="$CLI_DIR/node_modules/.bin:$PATH"
-      node production/quota-readiness.mjs
-    )
-
-The command queries Monitoring metric descriptors and bounded recent time-series observations for byte metrics. Confirm the resource and database scope, time window and aggregation. A latest byte gauge is not monthly egress. A truncated or empty series is not evidence of zero. For a cumulative counter use the increase over the quota period, accounting for counter resets; for a delta series add the matching intervals. If the read-only API is denied, use Metrics Explorer under the same project with the owner's existing browser access. If neither the metric API nor the dashboards expose quota-aligned current database size or chargeable monthly egress, record the missing metric and stop. Do not use an unrelated Firestore network gauge as billed egress or enable billing to obtain it.
-
-In Cloudflare open **Workers & Pages → Durable Objects** for the exact account, then **Metrics** for SQLite namespaces. Capture UTC quota-day account usage for request equivalents, active duration in GB-s, SQLite row reads/writes and total storage. Include staging and unrelated namespaces. Use account totals when available. If only namespace charts are shown, inventory every relevant namespace, align their windows and sum complete nonoverlapping usage. A missing chart or incomplete namespace inventory blocks clearance. The supported GraphQL datasets are durableObjectsInvocationsAdaptiveGroups, durableObjectsPeriodicGroups, and durableObjectsStorageGroups. Use existing account analytics access only. Check whether hibernating WebSocket message counts are included before converting them to equivalents, and avoid counting them again. Confirm the account is on Free and Firebase is on Spark. [Cloudflare Durable Objects metrics](https://developers.cloudflare.com/durable-objects/observability/metrics-and-analytics/) · [Cloud Monitoring time series](https://cloud.google.com/monitoring/api/ref_v3/rest/v3/projects.timeSeries/list)
-
-| Available observation | Scope and use |
+| Observed evidence | Value |
 | --- | --- |
-| 20 Firestore reads and displayed 0% read/write/delete quota | Owner's displayed 24-hour window. Use precise quota counters where available; a rounded 0% is not a literal zero. |
-| 1 peak daily active Auth user | Owner-reported, against the existing Auth product mode and its applicable limits. |
-| 64 Worker invocations and 0 errors | Owner's displayed account window. These do not measure Durable Objects requests. |
-| 2.43 ms median and 3.19 ms P99 CPU | Staging Worker observations. Against 10 ms, they are 24.3% and 31.9% respectively. Use the P99 only as a planning proxy and confirm production on release. |
-| Firestore storage/egress and Durable Objects/SQLite | No authorized account observation was available during preparation. Obtain the actual measurements above before proceeding. |
+| Firestore default-database storage | 154,694,007 bytes, 14.41% of 1 GiB. The owner reported partial pagination. |
+| Firestore reads and quota counters | 20 reads in the earlier displayed 24-hour window and rounded 0% for reads, writes and deletes |
+| Firebase Auth | One peak daily active user |
+| Worker account | 47 invocations and zero Worker errors in the displayed 24-hour window |
+| Cloudflare Durable Objects, December 6 | 149 requests, 1.01 GB-s, 145 SQLite rows read, 126 written, and 49.15 kB of storage across one listed namespace. Seven DO errors. |
+| Staging CPU planning proxy | 2.43 ms median and 3.19 ms P99. Production CPU remains unobserved. |
+| Firestore monthly egress | Unknown. No matching allocation/usage or rate/net_usage series. |
 
-Enter observed utilization and projected total separately in the release evidence. Starting event projection for one editor and five displays over four hours is 13,072 Firestore reads and 2,826 writes before other activity. This adds about 26.1 and 14.1 percentage points to the daily 50,000/20,000 limits. Apply the current usage plus planned load for every resource. Escalate at 60% and require projected total below 80%. Keep storage and monthly egress separate from daily operation counts. No telemetry value is asserted for the new Worker or namespace.
+Review the seven historical DO errors in the existing namespace’s records. Zero outer Worker errors does not resolve them. If the errors indicate a continuing issue or their release impact cannot be assessed, stop before the freeze. Record the owner’s review in the evidence file. Do not repeat the stress test.
+
+Populate each observable resource with observed and projected utilization separately. Retain 60% escalation and a strict projected ceiling below 80%. Use the established four-hour 1 editor / 5 display envelope as a conservative planning input for the shorter pilot, with 13,072 Firestore reads and 2,826 writes before unrelated traffic. Do not extrapolate the new namespace's production CPU from staging as measured usage. The applicable planning inputs, scopes, and quotas are documented in [production preparation](../PRODUCTION-TRANSITION.md#capacity-and-stop-conditions).
+
+**Unknown egress exception.** The owner may grant only the following one-window operational exception. Monthly egress stays null. Schedule the UTC window to start after publication, within 24 hours of clearance, and last no more than 60 minutes. The release guard requires the exact authorization phrase, a recorded unavailable-telemetry reason, and express acceptance of the restrictions and stop conditions. This is an operational limitation, not a bandwidth cap or proof of monthly headroom.
+
+- Run one approved existing program with one editor and up to five displays. No public onboarding, parallel programs, bulk queries, library browsing, or media tests. Limit reconnects and unnecessary Save or refresh activity. Keep all other users on maintenance or out of the production workflow under the owner's operational control.
+- Stop admitting new clients and pause new edits at the scheduled end, if any monitored usage reaches 60%, if a projection reaches 80%, or on a quota warning, resource-limit error, abnormal traffic or reconnects, fresh unexplained DO errors, or loss of operational visibility. Where safe settle receipts and Save; retain pending recovery instead of abandoning it. Use the prepared maintenance procedure and preserve the production namespace.
+- A larger or additional rollout requires a fresh owner decision with separately reviewed evidence. An expired pilot is not release clearance. The script validates the window before packaging; it does not enforce browser access or deadlines.
+
+Leave quota.firestoreEgress as null. In the private evidence file set durableObjectErrorsReviewed to true only after review. Record the conditional approval like this, replacing the two example values with the approved RFC 3339 UTC timestamps:
+
+    {
+      "authorization": "OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT",
+      "reason": "NO_MATCHING_EGRESS_SERIES",
+      "stopConditionsAccepted": true,
+      "maxEditors": 1,
+      "maxDisplays": 5,
+      "startUtc": "<approved UTC start ending in Z>",
+      "endUtc": "<approved UTC end ending in Z>"
+    }
+
+Put this object at egressException in the release evidence. The separate general deployment authorization stays required. If either authorization is missing, the existing numerical gate applies. Neither an absent quota entry nor an estimated egress percentage qualifies for the exception.
 
 Confirm that Authentication → Settings → Authorized domains includes **ssgoperate.web.app**, and Google sign-in is enabled in the original project. The prior accepted Auth evidence covers the old origin. If needed, add only this exact domain under separately authorized deployment, without removing existing domains or changing users, providers or UIDs. Confirm required single-field indexes from the sealed index/exemption inventory and current readiness. The approved application needs no new composite index. Preserve unrelated indexes. A specific required exemption or missing index must be resolved with a separately reviewed targeted change before the readiness gate.
 
@@ -76,6 +86,17 @@ Set the following variables from the clean release-preparation checkout. The fir
     printf '%s\n' "$WORK/evidence.json"
 
 Fill the private evidence file with actual quota percentages and the verified attestations. Use the authorization phrase already required by the transition guard and current UTC verify time when signing off. The freeze-related entries are marked true only after completion. Keep the independent backup and review SHA evidence. An unresolved item stays false or null and prevents the release.
+
+Before any production mutation, validate the quota evidence in the current shell. This command is local and does not repeat quota discovery:
+
+    node --input-type=module - "$WORK/evidence.json" <<'JS'
+    import {readFileSync} from 'node:fs';
+    import {requireQuotaClearance} from './production/transition.mjs';
+    const evidence=JSON.parse(readFileSync(process.argv[2],'utf8'));
+    if(evidence.authorization!=='OWNER AUTHORIZES CONTROLLED PRODUCTION RELEASE')
+      throw Error('Owner deployment authorization required');
+    requireQuotaClearance(evidence);
+    JS
 
 Once existing editors are reconciled and stopped, enforce the authorized freeze and serve maintenance at the official URL. These are production mutations.
 

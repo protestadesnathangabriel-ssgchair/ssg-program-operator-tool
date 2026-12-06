@@ -23,6 +23,8 @@
   "maintenancePlanReady": false,
   "excludedDataProtectionAccepted": false,
   "hostingDomainAuthConfirmed": false,
+  "durableObjectErrorsReviewed": false,
+  "egressException": null,
   "quota": {
     "firestoreReads": null,
     "firestoreWrites": null,

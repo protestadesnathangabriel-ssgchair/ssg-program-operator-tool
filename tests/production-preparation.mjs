@@ -8,7 +8,7 @@ import {runInNewContext} from 'node:vm';
 import {backup,collections,coverage,demo,encode,load,prefix,project,restore,sha,transport,verify} from '../production/backup.mjs';
 import {classify,review} from '../production/compatibility.mjs';
 import {capture} from '../production/metadata.mjs';
-import {application,buildPackage,requireRelease,site,staging,v1,validateTargets,verifyAssets,verifyHostingProject} from '../production/transition.mjs';
+import {application,buildPackage,requireRelease,requireQuotaClearance,site,staging,v1,validateTargets,verifyAssets,verifyHostingProject} from '../production/transition.mjs';
 import {rollbackMode} from '../production/rollback.mjs';
 import {seed} from '../worker/model.mjs';
 
@@ -187,6 +187,28 @@ test('production package and release evidence fail closed on target, quota, fres
   assert.throws(()=>requireRelease({...opts,evidence:{...evidence,excludedDataProtectionAccepted:false}}),/excludedDataProtectionAccepted/);
   evidence.quota.firestoreReads.projectedPercent=80;
   assert.throws(()=>requireRelease(opts),/firestoreReads/);
+});
+
+test('unknown egress requires an explicit bounded owner exception and preserves every other quota gate',()=>{
+  const evidence=load(new URL('../production/release-evidence.example.json',import.meta.url));
+  for(const key of Object.keys(evidence.quota))evidence.quota[key]={usedPercent:10,projectedPercent:20};
+  evidence.quota.firestoreEgress=null;
+  assert.throws(()=>requireQuotaClearance(evidence),/Durable Object errors/);
+  evidence.durableObjectErrorsReviewed=true;
+  assert.throws(()=>requireQuotaClearance(evidence),/firestoreEgress/);
+  const start=Date.now()+60000;
+  evidence.egressException={authorization:'OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT',
+    reason:'NO_MATCHING_EGRESS_SERIES',stopConditionsAccepted:true,maxEditors:1,maxDisplays:5,
+    startUtc:new Date(start).toISOString(),endUtc:new Date(start+3600000).toISOString()};
+  requireQuotaClearance(evidence);
+  evidence.quota.firestoreEgress={usedPercent:0,projectedPercent:0};
+  assert.throws(()=>requireQuotaClearance(evidence),/must remain unknown/);
+  evidence.quota.firestoreEgress=null;
+  evidence.egressException.maxDisplays=6;
+  assert.throws(()=>requireQuotaClearance(evidence),/restricted egress pilot/);
+  evidence.egressException.maxDisplays=5;
+  evidence.quota.doDuration.projectedPercent=80;
+  assert.throws(()=>requireQuotaClearance(evidence),/doDuration/);
 });
 
 test('read-only metadata masks identity secrets and pins the original project',async()=>{
