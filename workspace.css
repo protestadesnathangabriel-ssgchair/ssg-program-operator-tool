@@ -103,9 +103,9 @@ button.media-result { display: block; width: 100%; border: 0; border-bottom: 1px
 .seq-visual-caps { text-transform: uppercase; }
 
 /* Program prompters keep the reading guide in a stationary rail beside the script. */
-.program-reading-area { --marker-rail: clamp(30px, 5vw, 68px); position: relative; min-height: 0; min-width: 0; flex: 1 1 0; overflow: hidden; }
+.program-reading-area { --marker-rail: clamp(34px, 5.625vw, 76px); position: relative; min-height: 0; min-width: 0; flex: 1 1 0; overflow: hidden; }
 .program-reading-area > .display-scroll { height: 100% !important; padding-inline-start: var(--marker-rail); }
-.program-reading-marker { position: absolute; left: 0; top: 25%; width: min(clamp(18px, 4vw, 32px), calc(var(--marker-rail) - 10px)); aspect-ratio: 8 / 9; background: #ffdb55; clip-path: polygon(0 0, 100% 50%, 0 100%); transform: translateY(-50%); pointer-events: none; }
+.program-reading-marker { position: absolute; left: 0; top: 25%; width: min(clamp(20px, 4.5vw, 36px), calc(var(--marker-rail) - 11px)); aspect-ratio: 9 / 10; background: #ffdb55; clip-path: polygon(0 0, 100% 50%, 0 100%); transform: translateY(-50%); pointer-events: none; }
 .program-reading-marker[hidden] { display: none; }
 .production-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; padding: 10px clamp(8px, 2vw, 24px); border-top: 1px solid #343d51; background: #121722; }
 .production-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(4px, 1vw, 12px); }
