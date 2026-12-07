@@ -217,6 +217,22 @@ test('unknown egress requires an explicit owner acceptance and preserves every o
   assert.throws(()=>requireQuotaClearance(evidence),/doDuration/);
 });
 
+test('release quota planning preserves unknown observations and guards proxy bounds',async()=>{
+  const {quota}=await import('../production/release-quota.mjs');
+  const evidence={quota:structuredClone(quota),durableObjectErrorsReviewed:true,
+    durableObjectErrorDisposition:'OWNER REVIEWED HISTORICAL ERRORS AND ACCEPTS RESIDUAL UNCERTAINTY',
+    egressException:{authorization:'OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR PRODUCTION OPERATIONS',
+      reason:'NO_MATCHING_EGRESS_SERIES',stopConditionsAccepted:true}};
+  requireQuotaClearance(evidence);
+  for(const metric of ['workerCpu','firestoreWrites','firestoreDeletes'])assert.equal(quota[metric].usedPercent,null);
+  assert.equal(quota.firestoreEgress,null);
+  evidence.quota.workerCpu.projectedPercent=20;
+  assert.throws(()=>requireQuotaClearance(evidence),/workerCpu/);
+  evidence.quota.workerCpu.projectedPercent=31.9;
+  evidence.quota.firestoreDeletes.displayedPercent=10;
+  assert.throws(()=>requireQuotaClearance(evidence),/firestoreDeletes/);
+});
+
 test('read-only metadata masks identity secrets and pins the original project',async()=>{
   const methods=[];
   const metadata=await capture({calls:8,authToken:()=> 'synthetic-only',request:async(url,options)=>{
