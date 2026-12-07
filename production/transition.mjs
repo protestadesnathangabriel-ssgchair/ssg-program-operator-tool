@@ -103,15 +103,14 @@ export function requireRelease({evidence,manifestSha,metadataSha,reviewSha,revis
 }
 
 export function requireQuotaClearance(evidence){
-  check(evidence.durableObjectErrorsReviewed===true,'Review Durable Object errors before release');
+  check(evidence.durableObjectErrorsReviewed===true&&
+    evidence.durableObjectErrorDisposition==='OWNER REVIEWED HISTORICAL ERRORS AND ACCEPTS RESIDUAL UNCERTAINTY',
+    'Review Durable Object errors and record the owner disposition before release');
   const conditional=evidence.egressException;
   if(conditional!==null&&conditional!==undefined){
-    const start=Date.parse(conditional.startUtc), end=Date.parse(conditional.endUtc), now=Date.now();
-    check(conditional.authorization==='OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT'&&
-      conditional.reason==='NO_MATCHING_EGRESS_SERIES'&&conditional.stopConditionsAccepted===true&&
-      conditional.maxEditors===1&&conditional.maxDisplays===5&&
-      Number.isFinite(start)&&Number.isFinite(end)&&start>=now&&start-now<=24*60*60*1000&&
-      end>start&&end-start<=60*60*1000,'Invalid owner authorization or window for the restricted egress pilot');
+    check(conditional.authorization==='OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR PRODUCTION OPERATIONS'&&
+      conditional.reason==='NO_MATCHING_EGRESS_SERIES'&&conditional.stopConditionsAccepted===true,
+    'Explicit owner acceptance of unknown Firestore egress and stop conditions is required');
   }
   for(const item of ['firestoreReads','firestoreWrites','firestoreDeletes','firestoreStorage','firestoreEgress',
     'auth','workerRequests','workerCpu','doRequests','doDuration','sqliteReads','sqliteWrites','sqliteStorage']){

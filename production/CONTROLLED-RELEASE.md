@@ -16,29 +16,21 @@ The owner verified that the existing ssgoperate site belongs to the original pro
 | Staging CPU planning proxy | 2.43 ms median and 3.19 ms P99. Production CPU remains unobserved. |
 | Firestore monthly egress | Unknown. No matching allocation/usage or rate/net_usage series. |
 
-Review the seven historical DO errors in the existing namespace’s records. Zero outer Worker errors does not resolve them. If the errors indicate a continuing issue or their release impact cannot be assessed, stop before the freeze. Record the owner’s review in the evidence file. Do not repeat the stress test.
+**Historical Durable Object review.** The owner supplied seven DO errors on December 6 across the one listed namespace. The separately reported Worker window had zero errors. These counters operate at different layers and may cover different windows. The counts establish historical errors, with no request-level cause, current recurrence, or production impact established. The production Worker uses a dedicated namespace. Do not infer that the errors were benign or resolved. The owner may accept this residual uncertainty after reviewing the available evidence and confirming there is no known ongoing fault that makes deployment unsafe. A known ongoing issue blocks release. Record both `durableObjectErrorsReviewed: true` and `durableObjectErrorDisposition: "OWNER REVIEWED HISTORICAL ERRORS AND ACCEPTS RESIDUAL UNCERTAINTY"` only after that decision. No stress test or quota rediscovery is required.
 
-Populate each observable resource with observed and projected utilization separately. Retain 60% escalation and a strict projected ceiling below 80%. Use the established four-hour 1 editor / 5 display envelope as a conservative planning input for the shorter pilot, with 13,072 Firestore reads and 2,826 writes before unrelated traffic. Do not extrapolate the new namespace's production CPU from staging as measured usage. The applicable planning inputs, scopes, and quotas are documented in [production preparation](../PRODUCTION-TRANSITION.md#capacity-and-stop-conditions).
+Populate each observable resource with observed and projected utilization separately for the actual planned workload. Retain 60% escalation and a strict projected ceiling below 80%. The earlier four-hour scenario is a planning reference. Production CPU remains unobserved. [Production capacity assumptions](../PRODUCTION-TRANSITION.md#capacity-and-stop-conditions)
 
-**Unknown egress exception.** The owner may grant only the following one-window operational exception. Monthly egress stays null. Schedule the UTC window to start after publication, within 24 hours of clearance, and last no more than 60 minutes. The release guard requires the exact authorization phrase, a recorded unavailable-telemetry reason, and express acceptance of the restrictions and stop conditions. This is an operational limitation, not a bandwidth cap or proof of monthly headroom.
-
-- Run one approved existing program with one editor and up to five displays. No public onboarding, parallel programs, bulk queries, library browsing, or media tests. Limit reconnects and unnecessary Save or refresh activity. Keep all other users on maintenance or out of the production workflow under the owner's operational control.
-- Stop admitting new clients and pause new edits at the scheduled end, if any monitored usage reaches 60%, if a projection reaches 80%, or on a quota warning, resource-limit error, abnormal traffic or reconnects, fresh unexplained DO errors, or loss of operational visibility. Where safe settle receipts and Save; retain pending recovery instead of abandoning it. Use the prepared maintenance procedure and preserve the production namespace.
-- A larger or additional rollout requires a fresh owner decision with separately reviewed evidence. An expired pilot is not release clearance. The script validates the window before packaging; it does not enforce browser access or deadlines.
-
-Leave quota.firestoreEgress as null. In the private evidence file set durableObjectErrorsReviewed to true only after review. Record the conditional approval like this, replacing the two example values with the approved RFC 3339 UTC timestamps:
+**Unknown egress acceptance for regular operations.** Leave `quota.firestoreEgress` explicitly null. Keep the separate general deployment authorization, and put this object at `egressException` in the private evidence file:
 
     {
-      "authorization": "OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT",
+      "authorization": "OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR PRODUCTION OPERATIONS",
       "reason": "NO_MATCHING_EGRESS_SERIES",
-      "stopConditionsAccepted": true,
-      "maxEditors": 1,
-      "maxDisplays": 5,
-      "startUtc": "<approved UTC start ending in Z>",
-      "endUtc": "<approved UTC end ending in Z>"
+      "stopConditionsAccepted": true
     }
 
-Put this object at egressException in the release evidence. The separate general deployment authorization stays required. If either authorization is missing, the existing numerical gate applies. Neither an absent quota entry nor an estimated egress percentage qualifies for the exception.
+The owner sets this only after accepting that monthly egress headroom is unverified. Regular operations are governed by the monitored free-tier limits and actual workload projections. This acceptance does not estimate or certify egress usage. If verified egress telemetry becomes available, use the measured gate for subsequent clearance.
+
+Stop admitting clients and pause new edits at 60% observed use, 80% projected use, a quota or resource-limit warning, abnormal traffic or reconnects, fresh unexplained DO errors, or loss of visibility into the other required metrics. Settle receipts and Save where safe. Retain pending recovery, put up maintenance when needed, and preserve the production namespace. The guard validates evidence before release. The owner enforces operating limits and stop conditions.
 
 Confirm that Authentication → Settings → Authorized domains includes **ssgoperate.web.app**, and Google sign-in is enabled in the original project. The prior accepted Auth evidence covers the old origin. If needed, add only this exact domain under separately authorized deployment, without removing existing domains or changing users, providers or UIDs. Confirm required single-field indexes from the sealed index/exemption inventory and current readiness. The approved application needs no new composite index. Preserve unrelated indexes. A specific required exemption or missing index must be resolved with a separately reviewed targeted change before the readiness gate.
 

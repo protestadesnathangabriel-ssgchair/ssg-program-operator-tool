@@ -24,6 +24,7 @@
   "excludedDataProtectionAccepted": false,
   "hostingDomainAuthConfirmed": false,
   "durableObjectErrorsReviewed": false,
+  "durableObjectErrorDisposition": null,
   "egressException": null,
   "quota": {
     "firestoreReads": null,

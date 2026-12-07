@@ -179,6 +179,7 @@ test('production package and release evidence fail closed on target, quota, fres
   Object.assign(evidence,{authorization:'OWNER AUTHORIZES CONTROLLED PRODUCTION RELEASE',preparation:revision,
     backupSha256:manifestSha,metadataSha256:metadataSha,reviewSha256:reviewSha,productionWorker:worker,
     productionAccountId:accountId,checkedAt:new Date().toISOString()});
+  evidence.durableObjectErrorDisposition='OWNER REVIEWED HISTORICAL ERRORS AND ACCEPTS RESIDUAL UNCERTAINTY';
   const opts={evidence,revision,manifestSha,metadataSha,reviewSha,worker,accountId};
   requireRelease(opts);
   assert.throws(()=>requireRelease({...opts,evidence:{...evidence,editsFrozen:false}}),/editsFrozen/);
@@ -189,24 +190,29 @@ test('production package and release evidence fail closed on target, quota, fres
   assert.throws(()=>requireRelease(opts),/firestoreReads/);
 });
 
-test('unknown egress requires an explicit bounded owner exception and preserves every other quota gate',()=>{
+test('unknown egress requires an explicit owner acceptance and preserves every other quota gate',()=>{
   const evidence=load(new URL('../production/release-evidence.example.json',import.meta.url));
   for(const key of Object.keys(evidence.quota))evidence.quota[key]={usedPercent:10,projectedPercent:20};
   evidence.quota.firestoreEgress=null;
   assert.throws(()=>requireQuotaClearance(evidence),/Durable Object errors/);
   evidence.durableObjectErrorsReviewed=true;
+  assert.throws(()=>requireQuotaClearance(evidence),/owner disposition/);
+  evidence.durableObjectErrorDisposition='OWNER REVIEWED HISTORICAL ERRORS AND ACCEPTS RESIDUAL UNCERTAINTY';
   assert.throws(()=>requireQuotaClearance(evidence),/firestoreEgress/);
-  const start=Date.now()+60000;
-  evidence.egressException={authorization:'OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT',
-    reason:'NO_MATCHING_EGRESS_SERIES',stopConditionsAccepted:true,maxEditors:1,maxDisplays:5,
-    startUtc:new Date(start).toISOString(),endUtc:new Date(start+3600000).toISOString()};
+  evidence.egressException={authorization:'OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR PRODUCTION OPERATIONS',
+    reason:'NO_MATCHING_EGRESS_SERIES',stopConditionsAccepted:false};
+  assert.throws(()=>requireQuotaClearance(evidence),/stop conditions/);
+  evidence.egressException.stopConditionsAccepted=true;
   requireQuotaClearance(evidence);
+  const previous=evidence.egressException.authorization;
+  evidence.egressException.authorization='OWNER ACCEPTS UNKNOWN FIRESTORE EGRESS FOR ONE RESTRICTED PILOT';
+  assert.throws(()=>requireQuotaClearance(evidence),/Explicit owner acceptance/);
+  evidence.egressException.authorization=previous;
   evidence.quota.firestoreEgress={usedPercent:0,projectedPercent:0};
   assert.throws(()=>requireQuotaClearance(evidence),/must remain unknown/);
+  delete evidence.quota.firestoreEgress;
+  assert.throws(()=>requireQuotaClearance(evidence),/must remain unknown/);
   evidence.quota.firestoreEgress=null;
-  evidence.egressException.maxDisplays=6;
-  assert.throws(()=>requireQuotaClearance(evidence),/restricted egress pilot/);
-  evidence.egressException.maxDisplays=5;
   evidence.quota.doDuration.projectedPercent=80;
   assert.throws(()=>requireQuotaClearance(evidence),/doDuration/);
 });
