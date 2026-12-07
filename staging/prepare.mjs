@@ -8,6 +8,8 @@ const fail=message=>{throw Error(message);};
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim();
 const production='ssg-program-operator-tool';
 const stagingName=/^ssg-operate-v2-staging(?:-[a-z0-9]{2,7})?$/;
+export const uiRevisionBranch='ssg-operate-v2-ui-revision-01';
+const uiRevisionBase='5822fcef45926983edc31f898032b711b006a52e';
 export const secretNames=['FIREBASE_SERVICE_EMAIL','FIREBASE_SERVICE_PRIVATE_KEY'];
 export function targets(c){
   const keys=['environment','firebaseProject','hostingSite','workerName','cloudflareAccountId','workersSubdomain','firebaseWeb'];
@@ -112,8 +114,15 @@ async function checkRemote(c,dir){
 export async function prepare(mode,settings,revision){
   if(!['build','preflight','deploy-worker','deploy-firebase'].includes(mode)||!settings||!/^[0-9a-f]{40}$/.test(revision||''))
     fail('Usage: node staging/prepare.mjs build|preflight|deploy-worker|deploy-firebase SETTINGS EXACT_COMMIT');
-  if(git('branch','--show-current')!=='ssg-operate-v2-development'||git('rev-parse','HEAD')!==revision||git('status','--porcelain'))
-    fail('Require clean ssg-operate-v2-development at the exact requested revision');
+  const branch=git('branch','--show-current');
+  const uiBuild=mode==='build'&&branch===uiRevisionBranch;
+  if((branch!=='ssg-operate-v2-development'&&!uiBuild)||git('rev-parse','HEAD')!==revision||git('status','--porcelain'))
+    fail('Require an approved staging branch at the exact requested revision with a clean worktree');
+  if(uiBuild){
+    git('merge-base','--is-ancestor',uiRevisionBase,revision);
+    git('diff','--exit-code',uiRevisionBase,revision,'--','.',':(exclude)index.html',':(exclude)workspace.css',
+      ':(exclude)tests/prompter-ui.cjs',':(exclude)staging/prepare.mjs',':(exclude)staging/deploy-hosting.mjs');
+  }
   const c=targets(JSON.parse(readFileSync(settings,'utf8'))), dir=stage(c,revision);
   console.log('Staging package',dir,revision,c.firebaseProject,c.hostingSite,c.workerName,c.origin,c.worker);
   if(mode==='build')return dir;

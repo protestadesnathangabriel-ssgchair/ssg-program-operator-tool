@@ -5,7 +5,7 @@ import {mkdirSync,readFileSync,realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {prepare,targets} from './prepare.mjs';
+import {prepare,targets,uiRevisionBranch} from './prepare.mjs';
 
 const backendBaseline='364753b455c4c5340a3ca84417b3dd9242eab79f';
 const firebaseVersion='14.27.0';
@@ -37,7 +37,8 @@ async function deploy(approved){
   check(workspace.startsWith('/'),'The saved staging checkout must be an absolute path.');
   process.chdir(workspace);
   check(realpathSync(join('staging','deploy-hosting.mjs'))===fileURLToPath(import.meta.url),'Run the script from the saved staging checkout.');
-  check(run('git',['branch','--show-current'])==='ssg-operate-v2-development','Use the staging development branch.');
+  check(['ssg-operate-v2-development',uiRevisionBranch].includes(run('git',['branch','--show-current'])),
+    'Use an approved staging Hosting branch.');
   check(run('git',['rev-parse','HEAD'])===approved&&!run('git',['status','--porcelain']),'Require the approved revision and a clean working tree.');
   run('git',['diff','--exit-code',backendBaseline,approved,'--','worker','wrangler.toml','live-model.js',
     'firestore.step4.rules','firestore.step4.indexes.json','firestore.rules','firebase.json','firebase.step4.json']);

@@ -1439,6 +1439,14 @@ function getStoredAuth(){
   function lineIcon(path){
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
   }
+  const prompterIcons={
+    minus:'M5 12h14',plus:'M5 12h14m-7-7v14',reset:'M3 12a9 9 0 1 1 2.6 6.4M3 5v7h7',
+    back:'M19 12H5m7-7-7 7 7 7',next:'m9 18 6-6-6-6',previous:'m15 18-6-6 6-6',
+    play:'m8 5 12 7-12 7z',pause:'M9 5v14m6-14v14',done:'m5 12 4 4L19 6',
+    fullscreen:'M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5',
+    marker:'M4 5v14m4-11 5 4-5 4m9-4h3'
+  };
+  function prompterIcon(name){return lineIcon(prompterIcons[name]);}
   function navButton(page,label,action,path){
     return `<button type="button" data-page="${page}" onclick="${action}">${lineIcon(path)}${label}</button>`;
   }
@@ -3700,7 +3708,7 @@ function getStoredAuth(){
         </div>
         <div class="lyrics-preview-wrap">
           <div class="lyric-preview-card"><div class="lyric-preview-head"><strong>16:9 PROMPTER PREVIEW</strong><span class="lyric-preview-badge">TEXT LYRICS</span></div><div class="lyric-preview-stage"><div class="lyric-preview-16x9"><div id="lyricPreviewScreen" class="lyric-screen"></div></div></div>
-            <div class="lyric-preview-controls"><button class="btn small primary" onclick="sendLyricToPrompter()">Send to Prompter</button><button class="btn small" onclick="cycleLyricBackground()">BG</button><span class="lyric-bg-status" title="Press P in the Prompter to cycle lyric theme">${esc(state.lyrics.backgroundName||'BLACK · ARIAL BOLD')}</span><button class="btn small" onclick="toggleLyricScroll()" id="lyricPlayBtn">PLAY</button><button class="btn small" onclick="prevLyricBlock()">‹</button><button class="btn small" onclick="nextLyricBlock()">›</button><span class="lyric-control-label">SPEED</span><select id="lyricSpeed" onchange="state.lyrics.speed=Math.max(1,Math.min(5,Number(this.value)||3));sendLyricState()">${[1,2,3,4,5].map(n=>`<option value="${n}" ${n===state.lyrics.speed?'selected':''}>${n}</option>`).join('')}</select><span class="lyric-control-label">TEXT</span><input id="lyricTextSize" type="range" min="22" max="80" value="${state.lyrics.textSize}" oninput="state.lyrics.textSize=Number(this.value);updateLyricPreview();sendLyricState()"><span class="lyric-control-label">WIDTH</span><input id="lyricLineWidth" type="range" min="35" max="100" value="${state.lyrics.lineWidth}" oninput="state.lyrics.lineWidth=Number(this.value);updateLyricPreview();sendLyricState()"></div>
+            <div class="lyric-preview-controls"><button class="btn small primary" onclick="sendLyricToPrompter()">Send to Prompter</button><button class="btn small" onclick="cycleLyricBackground()">BG</button><span class="lyric-bg-status" title="Press P in the Prompter to cycle lyric theme">${esc(state.lyrics.backgroundName||'BLACK · ARIAL BOLD')}</span><button class="btn small" onclick="toggleLyricScroll()" id="lyricPlayBtn" aria-label="Play">${prompterIcon('play')}</button><button class="btn small" onclick="prevLyricBlock()" aria-label="Previous block">${prompterIcon('previous')}</button><button class="btn small" onclick="nextLyricBlock()" aria-label="Next block">${prompterIcon('next')}</button><span class="lyric-control-label">SPEED</span><select id="lyricSpeed" onchange="state.lyrics.speed=Math.max(1,Math.min(5,Number(this.value)||3));sendLyricState()">${[1,2,3,4,5].map(n=>`<option value="${n}" ${n===state.lyrics.speed?'selected':''}>${n}</option>`).join('')}</select><span class="lyric-control-label">TEXT</span><input id="lyricTextSize" type="range" min="22" max="80" value="${state.lyrics.textSize}" oninput="state.lyrics.textSize=Number(this.value);updateLyricPreview();sendLyricState()"><span class="lyric-control-label">WIDTH</span><input id="lyricLineWidth" type="range" min="35" max="100" value="${state.lyrics.lineWidth}" oninput="state.lyrics.lineWidth=Number(this.value);updateLyricPreview();sendLyricState()"></div>
             <div class="lyric-shortcuts"><b>SHORTCUTS:</b> &#96;&#96;&#96; Send to Display · Space Play/Pause · 1–5 Speed · 0 Pause · Numpad + / − Scroll · ← ← Previous Block · → → Next Block (within 400ms) · P Change Theme · [ ] Text Size · − / = Line Width · T Top · ↑ / ↓ Manual</div>
           </div>
         </div>
@@ -3742,7 +3750,12 @@ function getStoredAuth(){
     state.lyrics.raf=requestAnimationFrame(loop);
   }
   function stopLyricScroll(){if(state.lyrics.raf)cancelAnimationFrame(state.lyrics.raf);state.lyrics.raf=null;const area=$('lyricPreviewScroll');if(area)state.lyrics.scrollPosition=area.scrollTop;state.lyrics.scrolling=false;}
-  function updateLyricPlayButton(){const b=$('lyricPlayBtn');if(b)b.textContent=state.lyrics.scrolling?'PAUSE':'PLAY';}
+  function updateLyricPlayButton(){
+    const button=$('lyricPlayBtn');
+    if(!button)return;
+    button.setAttribute('aria-label',state.lyrics.scrolling?'Pause':'Play');
+    button.innerHTML=prompterIcon(state.lyrics.scrolling?'pause':'play');
+  }
   function prevLyricBlock(){syncLyricInputs();const tab=activeLyricTab();if(!tab)return;state.lyrics.activeBlockIndex=Math.max(0,state.lyrics.activeBlockIndex-1);state.lyrics.scrolling=false;renderLyricsPage();sendLyricState();}
   function nextLyricBlock(){syncLyricInputs();const tab=activeLyricTab();if(!tab)return;state.lyrics.activeBlockIndex=Math.min(tab.blocks.length-1,state.lyrics.activeBlockIndex+1);state.lyrics.scrolling=false;renderLyricsPage();sendLyricState();}
   // Lyric Prompter keyboard policy:
@@ -4271,7 +4284,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
       document.body.innerHTML='<div class="auth-gate"><div class="auth-card"><div class="auth-brand">SSG PROGRAM GUIDE BUILDER<small>HOST VIEW LOCKED</small></div><p class="auth-sub">Host View requires an active signed-in session in this browser.</p></div></div>';
       return;
     }
-    document.body.innerHTML=`<div class="host-shell"><div class="host-toolbar"><div class="host-toolbar-title">PROGRAM PROMPT · HOST VIEW</div><div class="host-zoom-controls"><button type="button" onclick="changeHostZoom(-10)" aria-label="Zoom out">−</button><span id="hostZoomValue" class="host-zoom-value">100%</span><button type="button" onclick="changeHostZoom(10)" aria-label="Zoom in">+</button><button type="button" onclick="setHostZoom(100)">Reset</button><button type="button" class="host-exit-button" onclick="exitHostView()" aria-label="Exit Host View" title="Back to main site">←</button></div></div><main class="display-main host-main"><div id="displayContent" class="display-scroll host-scroll"><div id="displayZoomContent" class="display-zoom-content"><div style="font-size:14px;color:#aaa">Loading program...</div></div></div></main>${productionFooter(false)}</div>`;
+    document.body.innerHTML=`<div class="host-shell"><div class="host-toolbar"><div class="host-toolbar-title">PROGRAM PROMPT · HOST VIEW</div><div class="host-zoom-controls"><button type="button" onclick="changeHostZoom(-10)" aria-label="Zoom out">${prompterIcon('minus')}</button><span id="hostZoomValue" class="host-zoom-value">100%</span><button type="button" onclick="changeHostZoom(10)" aria-label="Zoom in">${prompterIcon('plus')}</button><button type="button" onclick="setHostZoom(100)">${prompterIcon('reset')}<span>Reset</span></button><button type="button" class="host-exit-button" onclick="exitHostView()" aria-label="Exit Host View" title="Back to main site">${prompterIcon('back')}</button></div></div><main class="display-main host-main">${programReadingArea(true)}</main>${productionFooter(false)}</div>`;
     startProductionFooter();
     displayState.zoom=100;
     // Keep Host View keyboard controls consistent with the other prompters.
@@ -4323,7 +4336,7 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
     if(!token){ document.body.innerHTML='<div class="auth-gate"><div class="auth-card"><div class="auth-brand">SSG PROGRAM GUIDE BUILDER<small>DISPLAY LOCKED</small></div><p class="auth-sub">This presenter window requires an active signed-in session.</p></div></div>'; return; }
     if(!viewOnly)openPresenterChannel();
     if(viewOnly&&(followUid||followGuide))document.body.classList.add('viewer-display-mode');
-    document.body.innerHTML=`<div class="display-shell production-display"><main class="display-main"><div id="displayContent" class="display-scroll" tabindex="0" aria-label="Program script"><div id="displayZoomContent" class="display-zoom-content">Loading program…</div></div>${productionFooter(!viewOnly)}</main></div>`;
+    document.body.innerHTML=`<div class="display-shell production-display"><main class="display-main">${programReadingArea(false)}${productionFooter(!viewOnly)}</main></div>`;
     startProductionFooter();
     window.addEventListener('message',e=>{
       if(e.origin!==location.origin)return;
@@ -4517,11 +4530,34 @@ function promptGuide(id){ safeRun('getGuide',[id],guide=>{state.guide=guide;show
   /* CONTROL */
   const cueState={guide:null,target:'display',timers:{},activeId:'',interval:null};
 
+  function programReadingArea(host){
+    return `<div class="program-reading-area"><div id="displayContent" class="display-scroll${host?' host-scroll':''}" tabindex="0" aria-label="Program script"><div id="displayZoomContent" class="display-zoom-content">Loading program…</div></div><span id="readingMarker" class="program-reading-marker" aria-hidden="true"></span></div>`;
+  }
+
+  function toggleReadingMarker(){
+    const marker=$('readingMarker'), button=$('readingMarkerToggle');
+    marker.hidden=!marker.hidden;
+    button.setAttribute('aria-pressed',String(!marker.hidden));
+  }
+
   function productionFooter(withCue){
-    return `<footer class="production-footer"><span>CLOCK <strong id="productionClock">—</strong></span><span>DATE <strong id="productionDate">—</strong></span><span>TRT <strong id="productionTrt" title="Elapsed time from the shared program start">—</strong></span>
-      ${withCue?`<label>Cue <select id="productionCue" aria-label="Active cue"></select></label><button type="button" onclick="startTimer($('productionCue').value)">Start cue</button><button type="button" onclick="pauseTimer($('productionCue').value)">Pause</button><button type="button" onclick="endTimer($('productionCue').value)">Done</button>`:''}
-      <span id="displayTimer" class="production-cue-timer"><span id="displayTimerSmall"></span> <span id="displayTimerName"></span> <strong id="displayTimerClock"></strong> <span id="displayOvertime"></span></span>
-      <span id="operatorDisplayStatus" role="status"></span><span id="displaySyncStatus" role="status"></span><span id="fullscreenStatus" role="status"></span><button type="button" onclick="toggleProductionFullscreen()">Fullscreen</button></footer>`;
+    return `<footer class="production-footer">
+      <div class="production-metrics">
+        <div class="production-metric"><span>Clock</span><strong id="productionClock">—</strong></div>
+        <div class="production-metric"><span>Date</span><strong id="productionDate">—</strong></div>
+        <div class="production-metric production-metric-trt"><span>TRT</span><strong id="productionTrt" title="Elapsed time from the shared program start">—</strong></div>
+      </div>
+      <div class="production-actions">
+        ${withCue?`<div class="production-cue-actions"><label>Cue <select id="productionCue" aria-label="Active cue"></select></label>
+        <button type="button" onclick="startTimer($('productionCue').value)">${prompterIcon('play')}<span>Start cue</span></button>
+        <button type="button" onclick="pauseTimer($('productionCue').value)">${prompterIcon('pause')}<span>Pause</span></button>
+        <button type="button" onclick="endTimer($('productionCue').value)">${prompterIcon('done')}<span>Done</span></button></div>`:''}
+        <button id="readingMarkerToggle" type="button" onclick="toggleReadingMarker()" aria-label="Reading marker" aria-pressed="true">${prompterIcon('marker')}<span>Marker</span></button>
+        <button type="button" onclick="toggleProductionFullscreen()">${prompterIcon('fullscreen')}<span>Fullscreen</span></button>
+      </div>
+      <span id="displayTimer" class="production-cue-timer" hidden><span id="displayTimerSmall"></span> <span id="displayTimerName"></span> <strong id="displayTimerClock"></strong> <span id="displayOvertime"></span></span>
+      <span id="operatorDisplayStatus" role="status"></span><span id="displaySyncStatus" role="status"></span><span id="fullscreenStatus" role="status"></span>
+    </footer>`;
   }
 
   async function toggleProductionFullscreen(){
